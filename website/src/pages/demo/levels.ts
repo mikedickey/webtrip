@@ -89,10 +89,13 @@ export function levelsFor(m: WebtripModule): Levels {
 
 const MINUS = "−";
 
+/** A dB value at the precision readouts show: one decimal place. */
+export const roundDb = (db: number) => Math.round(db * 10) / 10;
+
 /** A signed dB number with no unit: one decimal place, explicit sign, "−∞" for silence. */
 export function formatSignedDb(db: number): string {
   if (db === -Infinity) return `${MINUS}∞`;
-  const rounded = Math.round(db * 10) / 10;
+  const rounded = roundDb(db);
   if (rounded === 0) return "0.0";
   return `${rounded > 0 ? "+" : MINUS}${Math.abs(rounded).toFixed(1)}`;
 }

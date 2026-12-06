@@ -206,7 +206,19 @@ sample of ±1.0.**
   `f32` signal can legitimately exceed full scale before the device or wire
   clips it. Readings below −60 dBFS show as `−∞`.
 - **Readout:** the held peak in dBFS to one decimal place, `−∞` below the
-  scale. The readout is colored "warm" from −12 dBFS and "hot" from −3 dBFS.
+  scale.
+- **Zones:** an input meter's colors say what a reading means, so users don't
+  need to know which dBFS values are good. The bar's colors are pinned to
+  dBFS positions, and a faint strip shows them before any signal arrives. The
+  readout takes the zone's color and names it, so color is never the only cue.
+
+  | Zone | Peak (dBFS) | Meaning |
+  |---|---|---|
+  | quiet | below −30 | noise floor will dominate; raise input trim |
+  | low | −30 to −18 | usable, could be hotter |
+  | good | −18 to −6 | target: headroom for louder moments |
+  | hot | −6 to 0 | little headroom |
+  | clip | 0 and above | at or over full scale |
 
 ---
 
