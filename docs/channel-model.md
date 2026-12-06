@@ -225,8 +225,8 @@ sequenceDiagram
     GUM->>AW: ① live MediaStreamTrack(s),<br/>first in_channels kept by the<br/>node's Explicit channelCount
     Note over AW: worklet.js process() copies<br/>EVERY input channel plane<br/>into inputViews[ch]
     Note over AW: ② ProcessorHandle::render(in_channels, ...)<br/>→ AudioProcessor::process(...)<br/>→ SimpleMixer::render (mixer.rs)
-    Note over AW: ③ apply_gain over the planar<br/>gained scratch<br/>(in_channels × frames)
-    Note over AW: ④ level meter: max_channel_rms<br/>(loudest channel, not average)
+    Note over AW: ③ apply_gain over the planar<br/>gained scratch<br/>(in_channels × frames),<br/>ramped, never clamped
+    Note over AW: ④ level meter: sample_peak<br/>(across every channel)
     Note over AW: ⑤ interleave_planar →<br/>captured_interleaved (ONE<br/>conversion, feeds both ⑥ and<br/>the receive-side monitor mix)
     Note over AW: ⑥ conform_interleaved_channels<br/>to the ring's wire_channels<br/>(if they differ), resample to<br/>the wire rate (if the device<br/>rate differs), then<br/>AudioProcessor<br/>RingBuffer::write()s the<br/>wire frames
     AW-->>NET: RingBuffer<br/>(shared WASM memory)
@@ -273,7 +273,7 @@ sequenceDiagram
     Note over AW: ⑩ AudioProcessor::process:<br/>regulator.pop_frames_at(<br/>remote_interleaved, wire<br/>frames this callback spans,<br/>now) → peer channel count<br/>(0 = silence).<br/>SimpleMixer::render resamples<br/>to the device rate (if it<br/>differs), then:
     Note over AW: ⑪ map_to_output(<br/>remote_interleaved,<br/>remote_channels,<br/>remote_mapped, out_channels)
     Note over AW: ⑫ map_to_output(<br/>captured_interleaved,<br/>in_channels, monitor_mapped,<br/>out_channels): SAME policy,<br/>applied to local capture for<br/>the "hear yourself" monitor
-    Note over AW: ⑬ mix: remote_mapped +<br/>monitor_mapped ×<br/>monitor_volume,<br/>× output_volume, clamp
+    Note over AW: ⑬ mix: remote_mapped +<br/>monitor_mapped ×<br/>monitor_volume,<br/>× output_volume (ramped,<br/>never clamped)
     AW->>OUT: ⑭ worklet.js copies<br/>each outputViews[ch]<br/>into outputs[0][ch]
 ```
 
@@ -329,9 +329,10 @@ The policy itself:
    channels are dropped, extra destination channels are silent.
 
 There's also `interleave_planar` (planar → interleaved, used once per callback
-to build `captured_interleaved`) and `max_channel_rms` (the level meter: the
-*loudest* capture channel, not their average — a single hot channel among
-quiet ones must still show on the meter).
+to build `captured_interleaved`) and `sample_peak` (the level meter: the
+largest sample magnitude across *every* capture channel, so a single hot
+channel among quiet ones still shows on the meter; see
+[audio-levels.md](audio-levels.md)).
 
 ---
 
@@ -433,7 +434,7 @@ stay live.
 | `getUserMedia` constraints, capture-width clamping, destination configuration, worklet node (re)building | `crates/web/src/audio/engine.rs` |
 | Worklet ABI (planar scratch buffers, `ProcessorCallback`/`ProcessorHandle::render`) | `crates/web/src/audio/worklet.rs` |
 | Worklet JS bridge (copies each channel plane in/out of WASM memory) | `crates/web/src/audio/worklet.js` |
-| Gain, metering, planar↔interleaved conversion, channel-mapping policy, rate conversion (`StreamResampler`) | `crates/core/src/audio/dsp.rs` |
+| Gain (with ramping), sample-peak metering, planar↔interleaved conversion, channel-mapping policy, rate conversion (`StreamResampler`) | `crates/core/src/audio/dsp.rs` |
 | Composing those into one callback's send and monitor/peer mix (`SimpleMixer`) | `crates/core/src/audio/mixer.rs` |
 | Ring/regulator pointer work, send/receive wiring | `crates/core/src/audio/processor.rs` |
 | Wire protocol header (bytes 14/15, payload sizing) | `crates/core/src/network/protocol.rs` |

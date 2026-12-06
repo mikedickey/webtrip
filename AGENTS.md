@@ -81,11 +81,44 @@ Therefore:
   explicitly in its docs (a `# Safety` or "Soundness" paragraph stating the gap) and
   link the tracking work, rather than leaving a silent assumption behind.
 
-## No Code Duplication
+## Audio Levels
 
-**Do not duplicate code anywhere in this codebase — including test code.** Before writing any function, type, constant, or block of logic, check whether it already exists and reuse it. If the same code would appear in more than one place, extract it to a shared location first.
+Any code that touches samples, gain, volume or meters follows
+[docs/audio-levels.md](docs/audio-levels.md). Read it before changing that
+code. The rules:
 
-This applies equally to test helpers, serialization utilities, fixture builders, and any other repeated patterns. When you spot existing duplication, fix it as part of the task at hand rather than leaving it in place.
+- **Samples are `f32`, full scale ±1.0**, in every buffer, API and anything
+  stored. The only conversions are inside the wire codec (JackTrip integer PCM
+  at 8/16/24 bits) and audio file readers/writers.
+- **An amplitude setting (gain, volume, monitor, any level) is one `f32`
+  linear multiplier.** 0.0 gives exact silence and 1.0 is bit-for-bit
+  transparent. Values must be finite and ≥ 0, clamped to the control's
+  maximum. Mute is 0.0 at the engine and in APIs, not a separate flag; a UI
+  may persist its own boolean mute switch beside the level.
+- **Never use integers for amplitude.** That rules out percent, ×1000 and
+  dB×100. Share the value with the audio thread as `f32` bits in an
+  `AtomicU32`.
+- **APIs and persisted settings carry the linear `f32`**, never dB or percent.
+- **Gain and mix stages never clamp to ±1.0.** Clipping happens only where
+  samples become fixed-point: the wire encoder, file writers, the device.
+- **Ramp amplitude changes across one processing block.** Don't jump.
+- **People see dB**: faders run −∞ … +6 dB with unity at 75% of the travel,
+  and input trim is ±24 dB plus a mute button.
+- **Meters publish linear sample peak.** The UI draws dBFS from −60 to +6 with
+  peak hold and a latching clip light.
+- **Convert with the shared helpers** in `crates/core/src/audio/level.rs`
+  (`db_to_amplitude` / `amplitude_to_db`, exported to JS as `dbToAmplitude` /
+  `amplitudeToDb`, with the range constants). Don't write another copy.
+
+## Duplication
+
+**Reuse before you write.** Search for an existing function, type or constant first.
+
+**Dedupe knowledge, not text.** Extract when the copies encode one decision that must change together: a wire format, level math, a constant, a validation rule, a multi-step algorithm. Tolerate duplication when the copies are small (a few lines), coincidentally similar, or sit on opposite sides of a boundary (the crate platform rule, a Rust/JS contract). A third copy is the signal to extract the other two cases. Don't extract into a helper that needs a flag or callback to cover its callers' differences.
+
+**Tests:** share setup and fixture builders once they repeat and aren't trivial. Keep expected values and assertions inline, since they are the test.
+
+**Existing duplication:** fix it only if it's in code you're already changing or it caused the bug. Otherwise mention it and leave it.
 
 ## Build Commands
 
@@ -158,7 +191,7 @@ never imports `network` (both may use `stream`); `session.rs` composes them.
 - **`crates/core/src/network/protocol.rs`** — JackTrip 16-byte wire protocol (serialization, sample rate encoding)
 - **`crates/web/src/network/signaling.rs`** — Hub server WebSocket signaling for WebRTC/WebTransport
 - **`crates/core/src/stream/ring_buffer.rs`** — Lock-free SPSC queue with `Atomics.waitAsync` wake-up
-- **`crates/core/src/audio/params.rs`** — Atomic shared state for volume, gain, peaks across threads
+- **`crates/core/src/audio/params.rs`** — Atomic shared state for gain, volume and meters across threads (units and rules: [docs/audio-levels.md](docs/audio-levels.md))
 - **`crates/api/src/api/`** — HTTP API client (reqwest) for JackTrip Virtual Studio REST API
 - **`crates/api/src/models/`** — Typed data models with auto-generated TypeScript types via `tsify-next`
 - **`crates/web/src/lib.rs`** — WASM entry point, exports `init()` and public types to JavaScript

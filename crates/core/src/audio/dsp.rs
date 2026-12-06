@@ -2,42 +2,55 @@
 //! knowledge of parameters, rings or regulators. The mixer composes these;
 //! nothing here may reach `params.rs` or any wasm-bound type.
 
-/// Apply `gain` to every sample in `input`, writing into `output`.
-/// Output samples are clamped to `[-1.0, 1.0]`.
+/// The gain at `frame` of a linear ramp from `from` to `to` across `frames`
+/// frames. The ramp steps once per frame and reaches exactly `to` on the last
+/// frame, so the next block can hold `to` with no discontinuity.
+#[inline]
+pub(crate) fn ramp_at(from: f32, to: f32, frame: usize, frames: usize) -> f32 {
+    if frame + 1 >= frames {
+        to
+    } else {
+        from + (to - from) * (frame + 1) as f32 / frames as f32
+    }
+}
+
+/// Multiply planar `input` (`frames` frames per channel,
+/// `input[ch * frames + frame]`) by a gain that ramps from `from` to `to`
+/// across the block (see [`ramp_at`]), writing into `output`. Every channel of
+/// a frame gets the same gain. When `from == to` it is a plain multiply, and a
+/// copy at 1.0, so unity is bit-for-bit transparent. Nothing is clamped:
+/// samples may exceed ±1.0 (see `docs/audio-levels.md`).
 ///
 /// # Panics
 /// Panics if `output` is shorter than `input` — a shorter output would silently
 /// drop samples, which is always a bug at the call site.
-pub(crate) fn apply_gain(input: &[f32], gain: f32, output: &mut [f32]) {
+pub(crate) fn apply_gain(input: &[f32], frames: usize, from: f32, to: f32, output: &mut [f32]) {
     assert!(
         output.len() >= input.len(),
         "apply_gain: output buffer ({}) is shorter than input buffer ({})",
         output.len(),
         input.len(),
     );
-    for (out, &inp) in output.iter_mut().zip(input) {
-        *out = (inp * gain).clamp(-1.0, 1.0);
+    let output = &mut output[..input.len()];
+    if from == to {
+        if to == 1.0 {
+            output.copy_from_slice(input);
+        } else {
+            for (out, &inp) in output.iter_mut().zip(input) {
+                *out = inp * to;
+            }
+        }
+    } else {
+        for (i, (out, &inp)) in output.iter_mut().zip(input).enumerate() {
+            *out = inp * ramp_at(from, to, i % frames, frames);
+        }
     }
 }
 
-/// Compute the RMS (root mean square) of a sample slice.
+/// The sample peak of `samples`: the largest magnitude, across every channel.
 /// Returns `0.0` for an empty slice.
-pub(crate) fn compute_rms(samples: &[f32]) -> f32 {
-    if samples.is_empty() {
-        return 0.0;
-    }
-    let sum_squares: f32 = samples.iter().map(|&s| s * s).sum();
-    (sum_squares / samples.len() as f32).sqrt()
-}
-
-/// The level meter's RMS: the loudest of `channels` planar channels'
-/// individual RMS values, not their average — a single hot channel among
-/// quiet ones must still show on the meter. `planar` is `channels * frames`
-/// samples laid out `planar[ch * frames + frame]` (same layout `interleave_planar` reads).
-pub(crate) fn max_channel_rms(planar: &[f32], channels: usize, frames: usize) -> f32 {
-    (0..channels)
-        .map(|ch| compute_rms(&planar[ch * frames..(ch + 1) * frames]))
-        .fold(0.0f32, f32::max)
+pub(crate) fn sample_peak(samples: &[f32]) -> f32 {
+    samples.iter().fold(0.0f32, |peak, &s| peak.max(s.abs()))
 }
 
 /// Downmix `channels`-wide interleaved audio to mono by averaging each
@@ -399,28 +412,36 @@ mod tests {
 
     // --- apply_gain -------------------------------------------------------------
 
+    /// The steady-state cases: unity is bit-for-bit transparent, 0.0 is exact
+    /// silence, and gain above unity is not clamped at full scale.
     #[test]
-    fn test_apply_gain_clamped_above_full_scale() {
-        // At full scale (±1.0) with any gain > 1.0, the result must clamp to ±1.0.
-        let mut out = [0.0f32; 1];
-        apply_gain(&[1.0], 100.0, &mut out);
-        assert!((out[0] - 1.0).abs() < EPS, "positive over-gain must clamp to 1.0");
+    fn test_apply_gain_unity_silence_and_boost() {
+        let input = [0.5f32, -0.75, 1.0, 0.3];
+        let mut output = [-99.0f32; 4];
 
-        apply_gain(&[-1.0], 100.0, &mut out);
-        assert!((out[0] - (-1.0)).abs() < EPS, "negative over-gain must clamp to -1.0");
+        apply_gain(&input, 2, 1.0, 1.0, &mut output);
+        assert_eq!(output, input, "unity must be transparent");
+
+        apply_gain(&input, 2, 0.0, 0.0, &mut output);
+        assert!(output.iter().all(|&s| s == 0.0), "0.0 must be exact silence: {output:?}");
+
+        apply_gain(&input, 2, 4.0, 4.0, &mut output);
+        assert_eq!(output, [2.0, -3.0, 4.0, 1.2], "boost must not clamp");
     }
 
+    /// A ramp steps per frame, gives every channel of a frame the same gain,
+    /// rises monotonically and ends exactly on the target.
     #[test]
-    fn test_apply_gain_scales_and_clamps() {
-        let input = [0.5f32, -0.5, 0.4, -0.4];
-        let mut output = [0.0f32; 4];
-
-        // Gain of 2.0: 0.5*2=1.0 (exactly at the ceiling), 0.4*2=0.8 (no clamp).
-        apply_gain(&input, 2.0, &mut output);
-        assert!((output[0] - 1.0).abs() < EPS);
-        assert!((output[1] - (-1.0)).abs() < EPS);
-        assert!((output[2] - 0.8).abs() < EPS);
-        assert!((output[3] - (-0.8)).abs() < EPS);
+    fn test_apply_gain_ramps_per_frame_across_channels() {
+        const FRAMES: usize = 4;
+        let input = [1.0f32; FRAMES * 2]; // two planar channels of 1.0
+        let mut output = [-99.0f32; FRAMES * 2];
+        apply_gain(&input, FRAMES, 0.0, 0.8, &mut output);
+        let (left, right) = output.split_at(FRAMES);
+        assert_eq!(left, right, "both channels of a frame get the same gain");
+        assert!(left.windows(2).all(|w| w[0] < w[1]), "ramp must rise every frame: {left:?}");
+        assert!(left[0] > 0.0, "the first frame has already stepped away from `from`");
+        assert_eq!(left[FRAMES - 1], 0.8, "ramp must end exactly on `to`");
     }
 
     #[test]
@@ -428,7 +449,18 @@ mod tests {
     fn test_apply_gain_panics_when_output_shorter_than_input() {
         let input = [0.5f32; 4];
         let mut output = [0.0f32; 3]; // shorter than input — must panic
-        apply_gain(&input, 1.0, &mut output);
+        apply_gain(&input, 4, 1.0, 1.0, &mut output);
+    }
+
+    // --- sample_peak --------------------------------------------------------
+
+    /// The largest magnitude of any sample in any channel, negative or above
+    /// full scale; silence for an empty slice.
+    #[test]
+    fn test_sample_peak_is_largest_magnitude() {
+        assert_eq!(sample_peak(&[]), 0.0);
+        assert_eq!(sample_peak(&[0.1, -0.7, 0.3, 0.2]), 0.7);
+        assert_eq!(sample_peak(&[0.1, 1.5, -0.3]), 1.5);
     }
 
     // --- downmix_to_mono ----------------------------------------------------
@@ -675,92 +707,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    // --- compute_rms ------------------------------------------------------------
-
-    #[test]
-    fn test_rms_empty_slice() {
-        assert!(compute_rms(&[]).abs() < EPS, "RMS of empty slice must be 0.0");
-    }
-
-    #[test]
-    fn test_rms_full_scale_sine() {
-        // A full-scale sine has theoretical RMS = 1/√2 ≈ 0.7071.
-        // With 1024 samples we get very close.
-        let n = 1024usize;
-        let samples: Vec<f32> = (0..n)
-            .map(|i| (2.0 * std::f32::consts::PI * i as f32 / n as f32).sin())
-            .collect();
-        let rms = compute_rms(&samples);
-        let expected = 1.0f32 / 2.0f32.sqrt(); // ≈ 0.70711
-        assert!(
-            (rms - expected).abs() < 1e-3,
-            "full-scale sine RMS: expected ≈{expected:.5}, got {rms:.5}"
-        );
-    }
-
-    #[test]
-    fn test_rms_dc_offset() {
-        // A constant signal of value `v` has RMS == |v|.
-        let dc = vec![0.5f32; 64];
-        assert!((compute_rms(&dc) - 0.5).abs() < EPS, "DC RMS must equal |v|");
-
-        let dc_neg = vec![-0.5f32; 64];
-        assert!((compute_rms(&dc_neg) - 0.5).abs() < EPS, "negative DC RMS must be 0.5");
-    }
-
-    // --- max_channel_rms ----------------------------------------------------
-
-    /// For `channels` in `1..=8`, construct per-channel DC levels that are
-    /// NOT all equal (channel `ch` holds constant value `(ch + 1) * 0.1`) so
-    /// a regression that accidentally averages instead of maxing fails this
-    /// assertion instead of coincidentally passing on uniform input. The
-    /// loudest channel is always the last one (`channels`), so its RMS
-    /// (== its DC level) must be the result.
-    #[test]
-    fn test_max_channel_rms_returns_loudest_channel_not_average() {
-        let frames = 8usize;
-        for channels in 1..=8usize {
-            let mut planar = vec![0.0f32; channels * frames];
-            for ch in 0..channels {
-                let level = (ch + 1) as f32 * 0.1;
-                planar[ch * frames..(ch + 1) * frames].fill(level);
-            }
-
-            let result = max_channel_rms(&planar, channels, frames);
-            let expected_loudest = channels as f32 * 0.1;
-            assert!(
-                (result - expected_loudest).abs() < EPS,
-                "channels={channels}: expected max (loudest channel) {expected_loudest}, got {result}"
-            );
-
-            let average: f32 = (1..=channels).map(|ch| ch as f32 * 0.1).sum::<f32>() / channels as f32;
-            if channels > 1 {
-                assert!(
-                    (result - average).abs() > EPS,
-                    "channels={channels}: result must not equal the average across channels"
-                );
-            }
-        }
-    }
-
-    /// At `channels = 1`, `max_channel_rms` must be exactly `compute_rms` of
-    /// the single channel — pins the pass-through identity using the same
-    /// full-scale sine signal as `test_rms_full_scale_sine`.
-    #[test]
-    fn test_max_channel_rms_single_channel_is_compute_rms() {
-        let n = 1024usize;
-        let samples: Vec<f32> = (0..n)
-            .map(|i| (2.0 * std::f32::consts::PI * i as f32 / n as f32).sin())
-            .collect();
-
-        let expected = compute_rms(&samples);
-        let actual = max_channel_rms(&samples, 1, n);
-        assert!(
-            (actual - expected).abs() < EPS,
-            "single-channel max_channel_rms must equal compute_rms: expected {expected}, got {actual}"
-        );
     }
 
     // --- StreamResampler -----------------------------------------------------

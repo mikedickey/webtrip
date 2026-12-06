@@ -95,7 +95,8 @@ webtrip.init();          // install the panic hook
 
 // Shared audio parameters (volume, gain, meters) live in WASM memory so the
 // AudioWorklet can read them; the session shares them. Never freed, so
-// create them once per page.
+// create them once per page. Every level is a linear amplitude (1.0 = 0 dB);
+// see the audio levels guide.
 const params = webtrip.createAudioParams();
 const session = new webtrip.WebTripSession(params);
 

@@ -32,11 +32,11 @@ flowchart TB
     subgraph WASM["Main thread: Rust/WASM (webtrip-web: lib.rs, session.rs)"]
         SESSION["<b>WebTripSession</b><br/>high-level orchestrator<br/>Audio (startAudio/stopAudio)<br/>and network (connectNetwork/<br/>disconnectNetwork) run<br/>independently<br/>Each Connection owns its<br/>transport and stream buffers<br/>(RingBuffer + Regulator),<br/>retired when it ends<br/>TickClock ticks a WebRTC<br/>transport"]
         ENGINE["<b>AudioEngine</b><br/>audio system manager<br/>Manages the Web Audio<br/>AudioContext<br/>Device enumeration<br/>(MediaDevices API)<br/>Creates and connects<br/>audio nodes<br/>Wraps AudioProcessor in<br/>an AudioWorkletNode"]
-        PARAMS["<b>AudioParams</b><br/>shared state<br/>Lock-free atomic values<br/>for thread-safe<br/>communication<br/>Volumes, gains, dB levels,<br/>peak tracking<br/>Shared between main thread<br/>and audio worklet thread"]
+        PARAMS["<b>AudioParams</b><br/>shared state<br/>Lock-free atomic values<br/>for thread-safe<br/>communication<br/>Linear gain, volumes and<br/>meter levels<br/>Shared between main thread<br/>and audio worklet thread"]
     end
     subgraph AW["AudioWorklet thread: JavaScript + WASM"]
         BRIDGE["<b>WasmAudioProcessor</b><br/>JS bridge (webtrip-web:<br/>audio/worklet.js)<br/>AudioWorkletProcessor<br/>implementation<br/>Calls into WASM for<br/>each audio buffer<br/>Bridges the Web Audio API<br/>and Rust audio processing"]
-        PROC["<b>AudioProcessor</b><br/>Rust DSP engine (webtrip-core:<br/>audio/processor.rs)<br/>Real-time processing on<br/>128-sample buffers<br/>Writes captured audio to<br/>the ring buffer<br/>Reads remote audio from the<br/>Regulator (jitter buffer)<br/>Volume metering (RMS → dB)<br/>Peak tracking with hold<br/>and decay<br/>Input gain, output mixing"]
+        PROC["<b>AudioProcessor</b><br/>Rust DSP engine (webtrip-core:<br/>audio/processor.rs)<br/>Real-time processing on<br/>128-sample buffers<br/>Writes captured audio to<br/>the ring buffer<br/>Reads remote audio from the<br/>Regulator (jitter buffer)<br/>Sample-peak metering<br/>with peak hold<br/>Input gain, output mixing"]
     end
     UI -->|JS bindings| SESSION
     UI -->|volumes, meters| PARAMS
@@ -58,7 +58,7 @@ flowchart TB
 
 - **RingBuffer**: Lock-free SPSC queue for local audio capture (AudioWorklet → transport); also carries the connection's send width
 - **Regulator**: Lock-free SPSC jitter buffer with Burg packet-loss concealment for network audio (transport → AudioWorklet). Adopts the peer's channel count and frames-per-packet from its first packet, and serves the audio callback a frame at a time, so callback size and packet size are independent
-- **AudioParams**: Atomic values for sharing device and metering state (volumes, gains, peaks) between threads
+- **AudioParams**: Atomic values for sharing device and metering state (linear gain, volumes and meter levels; see [audio-levels.md](audio-levels.md)) between threads
 
 ## Crate Layout
 
@@ -186,7 +186,7 @@ struct AudioProcessor {
 Communication options are extremely limited:
 1. **MessagePort**: Async message passing (too slow for real-time audio)
 2. **SharedArrayBuffer + Atomics**: Shared memory (manual synchronization)
-3. **AudioParams**: Float values only (very limited)
+3. **Web Audio `AudioParam`s** (not WebTrip's `AudioParams`): float automation values only (very limited)
 
 ### Why MessagePort Doesn't Work
 

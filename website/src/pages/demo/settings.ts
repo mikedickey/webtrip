@@ -1,4 +1,5 @@
 import type { AudioDevices, DeviceInfo } from "../../lib/webtrip";
+import type { Levels } from "./levels";
 
 export type TransportChoice = "auto" | "webrtc" | "webtransport";
 export type CaptureMode = "mixToMono" | "stereo" | "mono";
@@ -21,14 +22,20 @@ export interface DeviceSettings {
   noise: boolean;
   // null until the user picks one: the default depends on the input device.
   captureMode: CaptureMode | null;
+  // Linear amplitudes (docs/audio-levels.md): never dB or percent. `inputGain`
+  // is the trim's setting (> 0) and is kept while muted; `inputMuted` is the
+  // UI's mute switch. The engine is given 0 while muted.
   inputGain: number;
+  inputMuted: boolean;
   outputVolume: number;
   monitorVolume: number;
 }
 
 export type Settings = ConnectionSettings & DeviceSettings;
 
-const STORAGE_KEY = "webtrip.demo.settings";
+// Bumped when the level fields changed meaning (dB/percent -> linear): old
+// values are indistinguishable from valid linear ones, so they must not load.
+const STORAGE_KEY = "webtrip.demo.settings.v2";
 
 const TRANSPORT_CHOICES: readonly TransportChoice[] = ["auto", "webrtc", "webtransport"];
 const CAPTURE_MODE_CHOICES: readonly CaptureMode[] = ["mixToMono", "stereo", "mono"];
@@ -53,21 +60,35 @@ export function defaultSettings(devices: AudioDevices): Settings {
     echo: false,
     noise: false,
     captureMode: null,
-    inputGain: 0,
-    outputVolume: 100,
+    inputGain: 1,
+    inputMuted: false,
+    outputVolume: 1,
     monitorVolume: 0,
   };
 }
 
 // Copies the fields of `raw` whose type matches the corresponding field of
 // `fallback` (and, for enums, whose value is allowed); everything else keeps
-// the fallback. Guards against hand-edited or stale stored values.
-function sanitize(raw: unknown, fallback: Settings): Settings {
+// the fallback. Guards against hand-edited or stale stored values; levels
+// outside what the engine accepts (e.g. from an older format) are dropped.
+function sanitize(raw: unknown, fallback: Settings, levels: Levels): Settings {
   const r = (typeof raw === "object" && raw !== null ? raw : {}) as Record<string, unknown>;
   const str = (k: keyof Settings) => (typeof r[k] === "string" ? (r[k] as string) : (fallback[k] as string));
   const bool = (k: keyof Settings) => (typeof r[k] === "boolean" ? (r[k] as boolean) : (fallback[k] as boolean));
   const num = (k: keyof Settings) =>
     typeof r[k] === "number" && Number.isFinite(r[k]) ? (r[k] as number) : (fallback[k] as number);
+  const amplitude = (k: keyof Settings, max: number) => {
+    const v = num(k);
+    return v >= 0 && v <= max ? v : (fallback[k] as number);
+  };
+  // A trim of 0 would make unmuting silent, so it is not a valid setting. The
+  // engine accepts gains below the trim's floor, but the control cannot show
+  // them, so a lower saved gain is raised to the floor: what the engine is
+  // given then matches what the trim shows.
+  const trim = (k: keyof Settings, max: number) => {
+    const v = amplitude(k, max);
+    return v > 0 ? Math.max(v, levels.toAmplitude(levels.trimMinDb)) : (fallback[k] as number);
+  };
   const oneOf = <T extends string | null>(k: keyof Settings, allowed: readonly T[]) =>
     allowed.includes(r[k] as T) ? (r[k] as T) : (fallback[k] as T);
   return {
@@ -81,9 +102,10 @@ function sanitize(raw: unknown, fallback: Settings): Settings {
     echo: bool("echo"),
     noise: bool("noise"),
     captureMode: oneOf("captureMode", CAPTURE_MODE_CHOICES),
-    inputGain: num("inputGain"),
-    outputVolume: num("outputVolume"),
-    monitorVolume: num("monitorVolume"),
+    inputGain: trim("inputGain", levels.inputGainMax),
+    inputMuted: bool("inputMuted"),
+    outputVolume: amplitude("outputVolume", levels.faderMax),
+    monitorVolume: amplitude("monitorVolume", levels.faderMax),
   };
 }
 
@@ -96,10 +118,10 @@ function deviceAvailable(list: DeviceInfo[], id: string): boolean {
 // Settings for the first render of a visit: saved connection settings always
 // apply; the device-dependent group applies only if both saved devices are
 // present now, otherwise it is entirely defaults.
-export function resolveSettings(saved: unknown, devices: AudioDevices): Settings {
+export function resolveSettings(saved: unknown, devices: AudioDevices, levels: Levels): Settings {
   const defaults = defaultSettings(devices);
   if (saved == null) return defaults;
-  const s = sanitize(saved, defaults);
+  const s = sanitize(saved, defaults, levels);
   const devicesRestored =
     deviceAvailable(devices.inputDevices, s.inputDeviceId) &&
     deviceAvailable(devices.outputDevices, s.outputDeviceId);

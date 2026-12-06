@@ -24,7 +24,8 @@ const webtrip = await import("webtrip");
 await webtrip.default(); // instantiate the module, once per page
 webtrip.init();
 
-// Shared audio parameters (volume, gain, meters); never freed, so create once.
+// Shared audio parameters (volume, gain, meters as linear amplitudes); never
+// freed, so create once.
 const session = new webtrip.WebTripSession(webtrip.createAudioParams());
 session.setOnStateChange((state) => console.log("network:", state));
 
