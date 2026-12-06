@@ -1,55 +1,55 @@
 use std::sync::atomic::Ordering;
 
 use crate::audio::mixer::{ensure_len, DeviceIn, DeviceOut, MixControls, MixEngine, MixError, MixIo, MixLayout, NetIn, NetOut, SimpleMixer};
-use crate::audio::params::{AudioParams, MAX_DB, MIN_DB, decode_db, decode_volume, encode_db};
+use crate::audio::level::db_to_amplitude;
+use crate::audio::params::{load_f32, store_f32, AudioParams};
 use crate::limits::{wire_frames_per_callback, MAX_DEVICE_CHANNELS, MAX_WIRE_CHANNELS, RENDER_QUANTUM_FRAMES, WIRE_SAMPLE_RATE};
 use crate::stream::regulator::Regulator;
 use crate::stream::ring_buffer::RingBuffer;
 use crate::stream::shared_ptr::SharedPtr;
 
-/// Peak hold time in process calls (~48kHz / 128 samples = ~375 calls/sec)
-/// Hold peak for about 1.5 seconds
-const PEAK_HOLD_FRAMES: u32 = 560;
-/// Peak decay rate in dB per process call (smooth falloff)
-const PEAK_DECAY_RATE: f32 = 0.15;
+/// How long the meter's peak hold stays put before it falls, in seconds.
+const PEAK_HOLD_SECS: f32 = 1.5;
+/// How fast the meter bar, and the peak hold once it expires, fall back, in
+/// dB per second (a typical DAW/PPM release).
+const METER_FALL_DB_PER_SEC: f32 = 20.0;
+/// Readings below this (−120 dBFS) are flushed to exact silence, so a falling
+/// meter never decays into subnormal floats.
+const METER_FLOOR: f32 = 1e-6;
 
 // ==============================================================================
-// Meter math — dB conversion and peak hold/decay. These need `params`'
-// range constants, so they live here rather than in `dsp`.
+// Meter ballistics — pure, in linear amplitude, timed in device frames so the
+// rates do not depend on the callback size.
 // ==============================================================================
 
-/// Convert linear amplitude to decibels, clamped to [MIN_DB, MAX_DB].
-pub(crate) fn amplitude_to_db(amplitude: f32) -> f32 {
-    if amplitude <= 0.0 {
-        MIN_DB
-    } else {
-        (20.0 * amplitude.log10()).max(MIN_DB).min(MAX_DB)
-    }
+/// The input meter's state between callbacks: what [`AudioParams`] publishes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Meter {
+    /// The bar: rises instantly, falls at [`METER_FALL_DB_PER_SEC`].
+    pub(crate) level: f32,
+    /// The peak hold: the highest level, held [`PEAK_HOLD_SECS`], then falling.
+    pub(crate) peak: f32,
+    /// Device frames left before `peak` starts to fall.
+    pub(crate) hold_frames: u32,
 }
 
-/// Convert dB to linear gain multiplier.
-pub(crate) fn db_to_linear(db: f32) -> f32 {
-    10.0_f32.powf(db / 20.0)
-}
-
-/// Compute the next peak-hold/decay state given the current audio level and
-/// the previously stored peak state.
-///
-/// Returns `(new_peak_db, new_hold_counter)`.
-///
-/// Rules:
-/// - If `current_db >= peak_db`: new peak detected → reset hold counter to
-///   `PEAK_HOLD_FRAMES`.
-/// - Else if `hold_counter > 0`: still in hold window → decrement counter,
-///   peak stays put.
-/// - Else: hold expired → apply `PEAK_DECAY_RATE` (floored at `MIN_DB`).
-pub(crate) fn compute_peak_update(current_db: f32, peak_db: f32, hold_counter: u32) -> (f32, u32) {
-    if current_db >= peak_db {
-        (current_db, PEAK_HOLD_FRAMES)
-    } else if hold_counter > 0 {
-        (peak_db, hold_counter - 1)
-    } else {
-        ((peak_db - PEAK_DECAY_RATE).max(MIN_DB), 0)
+impl Meter {
+    /// The state after a callback of `frames` frames at `device_rate` Hz whose
+    /// sample peak was `block_peak`.
+    pub(crate) fn update(self, block_peak: f32, frames: usize, device_rate: u32) -> Self {
+        let fall = db_to_amplitude(-METER_FALL_DB_PER_SEC * frames as f32 / device_rate as f32);
+        let flush = |v: f32| if v < METER_FLOOR { 0.0 } else { v };
+        let level = flush(block_peak.max(self.level * fall));
+        // The marker never sits below the bar: after a reset clears `peak` but
+        // not `level`, the new peak is the bar itself, not the quieter block.
+        let (peak, hold_frames) = if block_peak >= self.peak {
+            (block_peak.max(level), (PEAK_HOLD_SECS * device_rate as f32) as u32)
+        } else if self.hold_frames > 0 {
+            (self.peak, self.hold_frames.saturating_sub(frames as u32))
+        } else {
+            (flush(self.peak * fall), 0)
+        };
+        Self { level, peak, hold_frames }
     }
 }
 
@@ -206,9 +206,9 @@ impl AudioProcessor {
         self.params.callback_count.fetch_add(1, Ordering::Relaxed);
 
         let controls = MixControls {
-            input_gain: db_to_linear(self.params.input_gain_db.load(Ordering::Relaxed) as f32 / 100.0),
-            monitor_volume: decode_volume(self.params.monitor_volume.load(Ordering::Relaxed)),
-            output_volume: decode_volume(self.params.output_volume.load(Ordering::Relaxed)),
+            input_gain: load_f32(&self.params.input_gain),
+            monitor_volume: load_f32(&self.params.monitor_volume),
+            output_volume: load_f32(&self.params.output_volume),
         };
 
         // Pop the peer stream first; `remote_channels == 0` (no network buffer,
@@ -259,27 +259,28 @@ impl AudioProcessor {
             ring.write(&self.wire_staging[..wire_out_frames * wire_channels]);
         }
 
-        let current_db = amplitude_to_db(meters.input_rms);
-        self.params.db_level.store(encode_db(current_db), Ordering::Relaxed);
-        self.update_peak_level(current_db);
+        self.publish_input_meter(meters.input_peak, frames);
 
         true
     }
 
-    /// Update peak level with hold and decay
-    fn update_peak_level(&self, current_db: f32) {
-        let current_peak_db = decode_db(self.params.peak_db_level.load(Ordering::Relaxed));
-        let hold_counter = self.params.peak_hold_counter.load(Ordering::Relaxed);
-
-        let (new_peak_db, new_hold_counter) = compute_peak_update(current_db, current_peak_db, hold_counter);
-
-        self.params.peak_hold_counter.store(new_hold_counter, Ordering::Relaxed);
-        // During the hold phase `compute_peak_update` returns the same f32 value it
-        // received, so `new_peak_db == current_peak_db` exactly (no arithmetic was
-        // done on it). Skipping the write avoids a decode→encode round-trip that
-        // can drift ±1 fixed-point count per frame due to f32 rounding.
-        if new_peak_db != current_peak_db {
-            self.params.peak_db_level.store(encode_db(new_peak_db), Ordering::Relaxed);
+    /// Advance the input meter by one callback and publish it. Only the audio
+    /// thread writes these, except [`AudioParams::reset_input_peak`], whose
+    /// reset flag is consumed here so a racing reset is not lost.
+    fn publish_input_meter(&self, block_peak: f32, frames: usize) {
+        let params = self.params;
+        let reset = params.input_peak_reset.swap(false, Ordering::Acquire);
+        let meter = Meter {
+            level: load_f32(&params.input_level),
+            peak: if reset { 0.0 } else { load_f32(&params.input_peak) },
+            hold_frames: if reset { 0 } else { params.input_peak_hold_frames.load(Ordering::Relaxed) },
+        }
+        .update(block_peak, frames, self.device_rate);
+        store_f32(&params.input_level, meter.level);
+        store_f32(&params.input_peak, meter.peak);
+        params.input_peak_hold_frames.store(meter.hold_frames, Ordering::Relaxed);
+        if block_peak >= 1.0 {
+            params.input_clipped.store(true, Ordering::Relaxed);
         }
     }
 
@@ -316,87 +317,54 @@ mod tests {
     /// Tolerance for floating-point comparisons.
     const EPS: f32 = 1e-4;
 
-    // --- db_to_linear / amplitude_to_db -----------------------------------------
+    // --- Meter ballistics ----------------------------------------------------
 
-    #[test]
-    fn test_db_linear_inversion_at_unity() {
-        // 0 dB == 1.0 in both directions.
-        assert!((db_to_linear(0.0) - 1.0).abs() < EPS);
-        assert!((amplitude_to_db(1.0) - 0.0).abs() < EPS);
+    /// Run `seconds` of silent callbacks of `frames` frames through `meter`.
+    fn silence_for(mut meter: Meter, seconds: f32, frames: usize) -> Meter {
+        let callbacks = (seconds * WIRE_SAMPLE_RATE as f32 / frames as f32).round() as usize;
+        for _ in 0..callbacks {
+            meter = meter.update(0.0, frames, WIRE_SAMPLE_RATE);
+        }
+        meter
     }
 
+    /// Instant attack; the bar falls at the configured dB/s while the peak
+    /// holds; the hold then falls at the same rate; and every rate is the same
+    /// at any callback size, because it is timed in frames, not callbacks.
     #[test]
-    fn test_db_linear_roundtrip_at_known_points() {
-        // dB → linear → dB must be identity within float tolerance.
-        for &db in &[-60.0_f32, -30.0, -20.0, -6.0, 0.0] {
-            let roundtrip = amplitude_to_db(db_to_linear(db));
-            assert!(
-                (roundtrip - db).abs() < EPS,
-                "round-trip failed at {db} dB: got {roundtrip}"
-            );
+    fn test_meter_ballistics_sequence_is_independent_of_block_size() {
+        let fall_after = |seconds: f32| db_to_amplitude(-METER_FALL_DB_PER_SEC * seconds);
+        for frames in [128usize, 256] {
+            let start = Meter { level: 0.0, peak: 0.0, hold_frames: 0 };
+            let hit = start.update(0.5, frames, WIRE_SAMPLE_RATE);
+            assert_eq!((hit.level, hit.peak), (0.5, 0.5), "{frames}: attack must be instant");
+
+            let held = silence_for(hit, 1.0, frames);
+            assert!((held.level - 0.5 * fall_after(1.0)).abs() < 1e-3, "{frames}: bar after 1 s: {}", held.level);
+            assert_eq!(held.peak, 0.5, "{frames}: peak must hold for {PEAK_HOLD_SECS} s");
+
+            // Hold expires at 1.5 s; one further second of fall.
+            let fallen = silence_for(held, PEAK_HOLD_SECS, frames);
+            assert!(fallen.peak < 0.5, "{frames}: peak must fall once the hold expires");
+            assert!((fallen.peak - 0.5 * fall_after(1.0)).abs() < 2e-3, "{frames}: peak after the hold: {}", fallen.peak);
+
+            let gone = silence_for(fallen, 10.0, frames);
+            assert_eq!((gone.level, gone.peak), (0.0, 0.0), "{frames}: a long silence must flush to exact zero");
         }
     }
 
+    /// Regression: a reset clears the peak but not the bar. The marker must
+    /// not drop below the falling bar for the hold time (it follows the bar).
     #[test]
-    fn test_amplitude_to_db_silence_clamps_to_min() {
-        assert!((amplitude_to_db(0.0) - MIN_DB).abs() < EPS);
-        assert!((amplitude_to_db(-1.0) - MIN_DB).abs() < EPS);
-    }
-
-    // --- compute_peak_update ----------------------------------------------------
-
-    #[test]
-    fn test_peak_decay_does_not_go_below_min_db() {
-        // Decay from a level very close to MIN_DB must floor at MIN_DB.
-        let near_floor = MIN_DB + 0.05; // less than one decay step above floor
-        let (floored, _) = compute_peak_update(MIN_DB - 10.0, near_floor, 0);
-        assert!(
-            (floored - MIN_DB).abs() < EPS,
-            "decayed peak must not go below MIN_DB"
-        );
-    }
-
-    // --- update_peak_level integration: hold-phase must not drift -----------
-
-    /// Verify that the stored `peak_db_level` fixed-point value does not change
-    /// during the hold window.  The regression being guarded: re-encoding a
-    /// decoded f32 via `encode_db(decode_db(stored))` can drift by ±1 count
-    /// per frame due to f32 rounding (e.g. 4321/100*100 → 4320.999 → 4320).
-    #[test]
-    fn test_peak_db_level_stable_during_hold() {
-        use crate::audio::params::{AudioParams, encode_db};
-
-        let params: &'static AudioParams = Box::leak(Box::new(AudioParams::default()));
-        let mut processor = AudioProcessor::new(params);
-
-        // Drive a loud signal through process() to establish a peak.
-        let loud: Vec<f32> = vec![1.0; 128];
-        let mut out = vec![0.0f32; 128];
-        processor.process(&loud, 1, &mut out, 1, 0.0);
-
-        let stored_after_peak = params.peak_db_level.load(std::sync::atomic::Ordering::Relaxed);
-        assert!(stored_after_peak > encode_db(-60.0), "a loud signal must raise the peak");
-
-        // Now feed silence for exactly PEAK_HOLD_FRAMES callbacks.
-        // The stored fixed-point value must remain bit-for-bit identical throughout.
-        let silence: Vec<f32> = vec![0.0; 128];
-        for frame in 0..PEAK_HOLD_FRAMES {
-            processor.process(&silence, 1, &mut out, 1, 0.0);
-            let stored = params.peak_db_level.load(std::sync::atomic::Ordering::Relaxed);
-            assert_eq!(
-                stored,
-                stored_after_peak,
-                "peak_db_level drifted on hold frame {frame}: expected {stored_after_peak}, got {stored}"
-            );
+    fn test_meter_peak_never_below_level_after_reset() {
+        let hit = Meter { level: 0.0, peak: 0.0, hold_frames: 0 }.update(0.5, 128, WIRE_SAMPLE_RATE);
+        let reset = Meter { peak: 0.0, hold_frames: 0, ..hit };
+        let mut meter = reset;
+        for _ in 0..200 {
+            meter = meter.update(0.0, 128, WIRE_SAMPLE_RATE);
+            assert!(meter.peak >= meter.level, "peak {} below bar {}", meter.peak, meter.level);
         }
-
-        // After hold expires, decay must have begun (stored value decreases).
-        processor.process(&silence, 1, &mut out, 1, 0.0);
-        let stored_after_decay = params.peak_db_level.load(std::sync::atomic::Ordering::Relaxed);
-        assert!(
-            stored_after_decay < stored_after_peak,
-            "peak must start decaying after the hold window expires"
-        );
+        assert!(meter.level > 0.0 && meter.peak > 0.0);
     }
 
     // --- process() wiring, end to end --------------------------------------
@@ -436,7 +404,7 @@ mod tests {
     }
 
     /// End-to-end wiring of `process()` at a real multichannel capture width:
-    /// gain → RMS → interleave-once → (ring write AND monitor mix). The pure
+    /// gain → peak → interleave-once → (ring write AND monitor mix). The pure
     /// helpers each have their own matrix test; what this pins is that
     /// `process` hands each of them the right buffer in the right layout —
     /// e.g. feeding the still-planar `gained_buffer` to `map_to_output`, or
@@ -449,7 +417,7 @@ mod tests {
         const MONITOR: f32 = 0.5;
 
         let params: &'static AudioParams = Box::leak(Box::new(AudioParams::default()));
-        params.set_monitor_volume(MONITOR);
+        params.set_monitor_volume(MONITOR).unwrap();
 
         let mut ring = RingBuffer::new();
         ring.set_wire_format(2);
@@ -585,38 +553,53 @@ mod tests {
         assert!(wire.iter().all(|&s| (s - LEVEL).abs() < EPS));
     }
 
+    /// The meter is measured after input gain and the clip light is a latch:
+    /// it lights when a sample reaches full scale (not just below), survives
+    /// silence, and only `reset_input_peak` clears it, with the peak hold.
     #[test]
-    fn test_peak_hold_then_decay_sequence() {
-        // Simulate a full hold-then-decay scenario over several ticks.
-        let signal_peak = -5.0f32;
-        let low_level = -40.0f32;
+    fn test_process_latches_clip_after_gain_until_reset() {
+        const FRAMES: usize = 128;
+        let params: &'static AudioParams = Box::leak(Box::new(AudioParams::default()));
+        let mut processor = AudioProcessor::new(params);
+        let mut out = vec![0.0f32; FRAMES];
 
-        // Tick 1: signal hits a new peak.
-        let (p, c) = compute_peak_update(signal_peak, MIN_DB, 0);
-        assert!((p - signal_peak).abs() < EPS);
-        assert_eq!(c, PEAK_HOLD_FRAMES);
+        processor.process(&vec![0.999; FRAMES], 1, &mut out, 1, 0.0);
+        assert!(!params.get_input_clipped(), "just below full scale is not a clip");
 
-        // Tick 2: level drops but hold keeps the peak.
-        let (p2, c2) = compute_peak_update(low_level, p, c);
-        assert!((p2 - signal_peak).abs() < EPS, "peak held during hold window");
-        assert_eq!(c2, PEAK_HOLD_FRAMES - 1);
+        params.set_input_gain(2.0).unwrap();
+        processor.process(&vec![0.5; FRAMES], 1, &mut out, 1, 0.0);
+        processor.process(&vec![0.5; FRAMES], 1, &mut out, 1, 0.0); // past the gain ramp
+        assert!(params.get_input_clipped(), "0.5 at +6 dB reaches full scale");
+        assert_eq!(params.get_input_peak(), 1.0, "the meter reads after input gain");
 
-        // Exhaust hold window by running PEAK_HOLD_FRAMES - 1 more ticks.
-        let mut peak = p2;
-        let mut counter = c2;
-        for _ in 0..(PEAK_HOLD_FRAMES - 1) {
-            let (np, nc) = compute_peak_update(low_level, peak, counter);
-            peak = np;
-            counter = nc;
-        }
-        assert_eq!(counter, 0, "hold window must be fully exhausted");
-        assert!((peak - signal_peak).abs() < EPS, "peak unchanged during hold");
+        processor.process(&vec![0.0; FRAMES], 1, &mut out, 1, 0.0);
+        assert!(params.get_input_clipped(), "the clip light latches through silence");
 
-        // Next tick: decay begins.
-        let (decayed, dc) = compute_peak_update(low_level, peak, counter);
-        assert!(decayed < peak, "peak must start decaying after hold expires");
-        assert!((decayed - (signal_peak - PEAK_DECAY_RATE).max(MIN_DB)).abs() < EPS);
-        assert_eq!(dc, 0);
+        params.reset_input_peak();
+        assert!(!params.get_input_clipped());
+        assert_eq!(params.get_input_peak(), 0.0);
+    }
+
+    /// Regression: a reset that lands between the audio thread's read and
+    /// write of the meter used to be overwritten by the old peak. Simulate the
+    /// lost zeroing (flag raised, stale peak still stored): the next callback
+    /// must drop the stale peak rather than hold it.
+    #[test]
+    fn test_process_honours_reset_flag_over_stale_peak() {
+        const FRAMES: usize = 128;
+        let params: &'static AudioParams = Box::leak(Box::new(AudioParams::default()));
+        let mut processor = AudioProcessor::new(params);
+        let mut out = vec![0.0f32; FRAMES];
+
+        processor.process(&vec![0.8; FRAMES], 1, &mut out, 1, 0.0);
+        assert_eq!(params.get_input_peak(), 0.8);
+
+        params.reset_input_peak();
+        store_f32(&params.input_peak, 0.8); // the audio thread's stale write-back
+        processor.process(&vec![0.0; FRAMES], 1, &mut out, 1, 0.0);
+        let level = params.get_input_level();
+        assert!(level < 0.8, "the bar has started to fall: {level}");
+        assert_eq!(params.get_input_peak(), level, "stale peak must not be held; the marker restarts at the bar");
     }
 
     /// A regulator whose FIFO is smaller than the callbacks the processor will

@@ -1,13 +1,18 @@
 import { useEffect, useRef } from "react";
 import type { DemoEngine } from "../../lib/webtrip";
+import { formatDb, formatSignedDb, levelsFor } from "./levels";
 
-const SCALE_MARKS = [-60, -48, -36, -24, -12, -6, -3, 0];
-const SEGMENT_COUNT = 60;
+// Marks between the ends of the scale, which come from the engine.
+const INNER_MARKS = [-48, -36, -24, -12, -6, -3, 0];
+const WARM_DBFS = -12;
+const HOT_DBFS = -3;
 
 /**
- * Input level meter. Levels change every audio callback, so the meter is
- * driven imperatively at requestAnimationFrame rate through refs rather than
- * React state — re-rendering at 60fps would be wasted work.
+ * Input level meter in dBFS (docs/audio-levels.md): sample peak with peak
+ * hold, and a clip light that latches until the meter or peak readout is
+ * clicked. Levels change every audio callback, so the meter is driven
+ * imperatively at requestAnimationFrame rate through refs rather than React
+ * state — re-rendering at 60fps would be wasted work.
  */
 export default function LevelMeter({ engine, active }: { engine: DemoEngine; active: boolean }) {
   const fillRef = useRef<HTMLDivElement>(null);
@@ -15,6 +20,14 @@ export default function LevelMeter({ engine, active }: { engine: DemoEngine; act
   const clipRef = useRef<HTMLDivElement>(null);
   const peakDisplayRef = useRef<HTMLDivElement>(null);
   const peakValueRef = useRef<HTMLSpanElement>(null);
+
+  const levels = levelsFor(engine.m);
+  const { meterMinDbfs, meterMaxDbfs } = levels;
+  const marks = [meterMinDbfs, ...INNER_MARKS, meterMaxDbfs];
+  // Percent of the bar for a dBFS reading, clamped to the scale.
+  const percent = (db: number) =>
+    ((Math.min(Math.max(db, meterMinDbfs), meterMaxDbfs) - meterMinDbfs) / (meterMaxDbfs - meterMinDbfs)) * 100;
+  const resetPeak = () => engine.params.resetInputPeak();
 
   useEffect(() => {
     const fill = fillRef.current!;
@@ -28,7 +41,7 @@ export default function LevelMeter({ engine, active }: { engine: DemoEngine; act
       peak.classList.remove("active");
       peak.style.left = "0%";
       clip.classList.remove("clipping");
-      peakValue.textContent = "-∞";
+      peakValue.textContent = formatDb(-Infinity);
       peakDisplay.classList.remove("hot", "warm");
       return;
     }
@@ -36,61 +49,51 @@ export default function LevelMeter({ engine, active }: { engine: DemoEngine; act
     const { params } = engine;
     let frameId: number;
     const animate = () => {
-      const volume = params.getVolumeLevel();
-      const peakVolume = params.getPeakLevel();
-      const db = params.getDbLevel();
-      const peakDb = params.getPeakDbLevel();
+      const db = levels.toDb(params.getInputLevel());
+      const peakDb = levels.toDb(params.getInputPeak());
 
-      fill.style.width = `${Math.min(volume, 100)}%`;
-      peak.style.left = `${Math.min(peakVolume, 100)}%`;
+      fill.style.width = `${percent(db)}%`;
+      peak.style.left = `${percent(peakDb)}%`;
       peak.classList.add("active");
+      clip.classList.toggle("clipping", params.getInputClipped());
 
-      // Hysteresis: latch on near clipping, release only well below it.
-      if (db >= -0.5) {
-        clip.classList.add("clipping");
-      } else if (db < -3) {
-        clip.classList.remove("clipping");
-      }
-
-      peakValue.textContent = peakDb <= -59 ? "-∞" : peakDb.toFixed(1);
-      if (peakDb >= -3) {
-        peakDisplay.classList.add("hot");
-        peakDisplay.classList.remove("warm");
-      } else if (peakDb >= -12) {
-        peakDisplay.classList.add("warm");
-        peakDisplay.classList.remove("hot");
-      } else {
-        peakDisplay.classList.remove("hot", "warm");
-      }
+      peakValue.textContent = peakDb < meterMinDbfs ? formatDb(-Infinity) : formatSignedDb(peakDb);
+      peakDisplay.classList.toggle("hot", peakDb >= HOT_DBFS);
+      peakDisplay.classList.toggle("warm", peakDb >= WARM_DBFS && peakDb < HOT_DBFS);
 
       frameId = requestAnimationFrame(animate);
     };
     frameId = requestAnimationFrame(animate);
     return () => cancelAnimationFrame(frameId);
+    // `levels` and `percent` derive from `engine` alone.
   }, [engine, active]);
 
   return (
     <div className="control-group">
       <div className="meter-header">
-        <label className="label">Level</label>
-        <div className="peak-db-display" ref={peakDisplayRef}>
+        <label className="label">Level (dBFS)</label>
+        <div className="peak-db-display" ref={peakDisplayRef} onClick={resetPeak} title="Click to reset peak and clip">
           <span className="peak-label">PEAK</span>
           <span className="peak-value" ref={peakValueRef}>
-            -∞
+            {formatDb(-Infinity)}
           </span>
         </div>
       </div>
       <div className="meter-wrapper">
         <div className="scale-markers">
-          {SCALE_MARKS.map((db) => (
-            <div key={db} className="scale-marker" style={{ left: `${((db + 60) / 60) * 100}%` }}>
-              <span className="marker-label">{db}</span>
+          {marks.map((db) => (
+            <div
+              key={db}
+              className={`scale-marker${db === 0 ? " unity" : ""}`}
+              style={{ left: `${percent(db)}%` }}
+            >
+              <span className="marker-label">{db > 0 ? `+${db}` : db}</span>
             </div>
           ))}
         </div>
-        <div className="meter-container">
+        <div className="meter-container" onClick={resetPeak} title="Click to reset peak and clip">
           <div className="meter-segments">
-            {Array.from({ length: SEGMENT_COUNT }, (_, i) => (
+            {Array.from({ length: meterMaxDbfs - meterMinDbfs }, (_, i) => (
               <div key={i} className="meter-segment" />
             ))}
           </div>

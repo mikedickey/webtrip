@@ -1,20 +1,52 @@
-use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 #[cfg(feature = "wasm")]
 use wasm_bindgen::prelude::*;
 
-/// Minimum dB level (silence threshold)
-pub const MIN_DB: f32 = -60.0;
-/// Maximum dB level (clipping)
-pub const MAX_DB: f32 = 0.0;
+use crate::audio::level::{fader_max, input_gain_max};
 
-#[inline] pub(crate) fn encode_db(db: f32) -> i32     { ((db - MIN_DB) * 100.0) as i32 }
-#[inline] pub(crate) fn decode_db(stored: i32) -> f32 { (stored as f32 / 100.0) + MIN_DB }
-#[inline] pub(crate) fn encode_volume(v: f32) -> u32   { (v * 1000.0) as u32 }
-#[inline] pub(crate) fn decode_volume(stored: u32) -> f32 { stored as f32 / 1000.0 }
-
+/// Load an `f32` stored as its bits in an `AtomicU32`.
 #[inline]
-fn db_to_percent(db: f32) -> f32 {
-    ((db - MIN_DB) / (MAX_DB - MIN_DB) * 100.0).max(0.0).min(100.0)
+pub(crate) fn load_f32(atomic: &AtomicU32) -> f32 {
+    f32::from_bits(atomic.load(Ordering::Relaxed))
+}
+
+/// Store an `f32` as its bits in an `AtomicU32`.
+#[inline]
+pub(crate) fn store_f32(atomic: &AtomicU32, value: f32) {
+    atomic.store(value.to_bits(), Ordering::Relaxed);
+}
+
+/// An amplitude setter was given a value that is not a finite number ≥ 0.
+///
+/// In JavaScript the setter throws an `Error` with this message.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InvalidAmplitude {
+    /// The rejected value.
+    pub value: f32,
+}
+
+impl std::fmt::Display for InvalidAmplitude {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "an amplitude must be a finite linear value >= 0, got {}", self.value)
+    }
+}
+
+impl std::error::Error for InvalidAmplitude {}
+
+#[cfg(feature = "wasm")]
+impl From<InvalidAmplitude> for JsValue {
+    fn from(error: InvalidAmplitude) -> Self {
+        JsError::new(&error.to_string()).into()
+    }
+}
+
+/// Store `value` in `atomic` if it is a finite number ≥ 0, clamped to `max`.
+fn set_amplitude(atomic: &AtomicU32, value: f32, max: f32) -> Result<(), InvalidAmplitude> {
+    if !value.is_finite() || value < 0.0 {
+        return Err(InvalidAmplitude { value });
+    }
+    store_f32(atomic, value.min(max));
+    Ok(())
 }
 
 /// Controls and meters shared between the control thread and the audio thread.
@@ -22,10 +54,14 @@ fn db_to_percent(db: f32) -> f32 {
 /// Every field is an atomic, so any thread may call any method at any time.
 /// The control side sets gain and volumes; the
 /// [`AudioProcessor`](crate::audio::processor::AudioProcessor) reads them each
-/// callback and writes the input meters and callback count back. Values are
-/// stored in fixed point: dB to 0.01 dB, volumes to 0.001.
+/// callback and writes the input meters and callback count back.
 ///
-/// In Rust, create one with [`Default`] (unity gain, full output, monitor off)
+/// Every amplitude, control or meter, is an `f32` linear value (0.0 is silence,
+/// 1.0 is unity, i.e. 0 dB or 0 dBFS), stored as its bits in an `AtomicU32`.
+/// Convert to and from dB with [`level`](crate::audio::level). See
+/// `docs/audio-levels.md` for the standard these follow.
+///
+/// In Rust, create one with [`Default`] (unity gain, unity output, monitor off)
 /// and give the processor a `&'static` to it, e.g. `Box::leak(Box::default())`,
 /// or call [`create_audio_params`], which does that and returns an
 /// [`AudioParamsHandle`]. JavaScript callers get the handle from
@@ -33,19 +69,26 @@ fn db_to_percent(db: f32) -> f32 {
 /// class named `AudioParams` is that handle, not this struct, which has no
 /// JavaScript binding.
 pub struct AudioParams {
-    /// Current dB level (stored as (db - MIN_DB) * 100 for fixed-point)
-    pub(crate) db_level: AtomicI32,
-    /// Peak dB level with hold/decay (stored same as db_level)
-    pub(crate) peak_db_level: AtomicI32,
-    /// Peak hold counter (frames remaining before decay starts)
-    pub(crate) peak_hold_counter: AtomicU32,
-    /// Input gain in dB * 100 (range: -2000 to +2000 for -20dB to +20dB)
-    pub(crate) input_gain_db: AtomicI32,
-    /// Output volume as linear multiplier * 1000 (range: 0 to 1000 for 0.0 to 1.0)
+    /// Input gain, linear.
+    pub(crate) input_gain: AtomicU32,
+    /// Output volume, linear; scales the peer stream and the monitor together.
     pub(crate) output_volume: AtomicU32,
-    /// Monitor volume as linear multiplier * 1000 (range: 0 to 1000 for 0.0 to 1.0)
-    /// Replaces the old loopback toggle - 0 means no monitoring
+    /// Monitor (hear yourself) level, linear; 0.0 is off.
     pub(crate) monitor_volume: AtomicU32,
+    /// Input meter bar: sample peak after input gain with fall-back ballistics, linear.
+    pub(crate) input_level: AtomicU32,
+    /// Input meter peak hold, linear.
+    pub(crate) input_peak: AtomicU32,
+    /// Device frames left before the peak hold starts to fall.
+    pub(crate) input_peak_hold_frames: AtomicU32,
+    /// Set by [`reset_input_peak`](Self::reset_input_peak); the audio thread
+    /// clears it and drops its own copy of the peak hold. Without it, a reset
+    /// landing between the audio thread's read and write of the meter would be
+    /// overwritten with the old peak.
+    pub(crate) input_peak_reset: AtomicBool,
+    /// Latched when an input sample reaches full scale; cleared only by
+    /// [`reset_input_peak`](Self::reset_input_peak).
+    pub(crate) input_clipped: AtomicBool,
     /// Total number of audio callbacks (process() calls)
     pub(crate) callback_count: AtomicU64,
 }
@@ -53,12 +96,14 @@ pub struct AudioParams {
 impl Default for AudioParams {
     fn default() -> Self {
         Self {
-            db_level: AtomicI32::new(0),
-            peak_db_level: AtomicI32::new(0),
-            peak_hold_counter: AtomicU32::new(0),
-            input_gain_db: AtomicI32::new(0), // 0 dB (unity gain)
-            output_volume: AtomicU32::new(1000), // 1.0 (full volume)
-            monitor_volume: AtomicU32::new(0), // 0.0 (monitoring off by default)
+            input_gain: AtomicU32::new(1.0f32.to_bits()),
+            output_volume: AtomicU32::new(1.0f32.to_bits()),
+            monitor_volume: AtomicU32::new(0.0f32.to_bits()),
+            input_level: AtomicU32::new(0.0f32.to_bits()),
+            input_peak: AtomicU32::new(0.0f32.to_bits()),
+            input_peak_hold_frames: AtomicU32::new(0),
+            input_peak_reset: AtomicBool::new(false),
+            input_clipped: AtomicBool::new(false),
             callback_count: AtomicU64::new(0),
         }
     }
@@ -126,61 +171,89 @@ macro_rules! audio_param_methods {
 }
 
 audio_param_methods! {
-    /// Get the current dB level (-60.0 to 0.0)
-    getDbLevel => fn get_db_level(self) -> f32 {
-        decode_db(self.db_level.load(Ordering::Relaxed))
+    /// Set the input gain: a linear multiplier, 0.0 (mute) up to +24 dB
+    /// (about 15.85). Larger values are clamped to the maximum.
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidAmplitude`] (a thrown `Error` in JavaScript) when `gain` is
+    /// negative, NaN or infinite; the setting is left unchanged.
+    setInputGain => fn set_input_gain(self, gain: f32) -> Result<(), InvalidAmplitude> {
+        set_amplitude(&self.input_gain, gain, input_gain_max())
     }
 
-    /// Get the peak dB level (-60.0 to 0.0)
-    getPeakDbLevel => fn get_peak_db_level(self) -> f32 {
-        decode_db(self.peak_db_level.load(Ordering::Relaxed))
+    /// Get the input gain (linear).
+    getInputGain => fn get_input_gain(self) -> f32 {
+        load_f32(&self.input_gain)
     }
 
-    /// Get the current volume level as a percentage (0.0 to 100.0)
-    /// Maps -60dB to 0% and 0dB to 100%
-    getVolumeLevel => fn get_volume_level(self) -> f32 {
-        db_to_percent(self.get_db_level())
+    /// Set the output volume: a linear multiplier, 0.0 (silent) up to +6 dB
+    /// (about 1.995). Larger values are clamped to the maximum.
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidAmplitude`] (a thrown `Error` in JavaScript) when `volume` is
+    /// negative, NaN or infinite; the setting is left unchanged.
+    setOutputVolume => fn set_output_volume(self, volume: f32) -> Result<(), InvalidAmplitude> {
+        set_amplitude(&self.output_volume, volume, fader_max())
     }
 
-    /// Get the peak level as a percentage (0.0 to 100.0)
-    getPeakLevel => fn get_peak_level(self) -> f32 {
-        db_to_percent(self.get_peak_db_level())
+    /// Get the output volume (linear).
+    getOutputVolume => fn get_output_volume(self) -> f32 {
+        load_f32(&self.output_volume)
     }
 
-    /// Set monitor volume (0.0 to 1.0)
-    setMonitorVolume => fn set_monitor_volume(self, volume: f32) {
-        self.monitor_volume.store(encode_volume(volume.clamp(0.0, 1.0)), Ordering::Relaxed);
+    /// Set the monitor level: a linear multiplier, 0.0 (off) up to +6 dB
+    /// (about 1.995). Larger values are clamped to the maximum.
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidAmplitude`] (a thrown `Error` in JavaScript) when `volume` is
+    /// negative, NaN or infinite; the setting is left unchanged.
+    setMonitorVolume => fn set_monitor_volume(self, volume: f32) -> Result<(), InvalidAmplitude> {
+        set_amplitude(&self.monitor_volume, volume, fader_max())
     }
 
-    /// Get monitor volume (0.0 to 1.0)
+    /// Get the monitor level (linear).
     getMonitorVolume => fn get_monitor_volume(self) -> f32 {
-        decode_volume(self.monitor_volume.load(Ordering::Relaxed))
+        load_f32(&self.monitor_volume)
+    }
+
+    /// The input meter's bar level: the sample peak after input gain, rising
+    /// instantly and falling back at a fixed rate. Linear; may exceed 1.0.
+    getInputLevel => fn get_input_level(self) -> f32 {
+        load_f32(&self.input_level)
+    }
+
+    /// The input meter's peak hold: the highest recent level, held about
+    /// 1.5 s before it falls. Linear; may exceed 1.0.
+    getInputPeak => fn get_input_peak(self) -> f32 {
+        load_f32(&self.input_peak)
+    }
+
+    /// Whether an input sample has reached full scale (1.0) since the last
+    /// [`reset_input_peak`](Self::reset_input_peak).
+    getInputClipped => fn get_input_clipped(self) -> bool {
+        self.input_clipped.load(Ordering::Relaxed)
+    }
+
+    /// Clear the input meter's peak hold and clip indicator.
+    ///
+    /// Zeroes the hold now (so it reads clear even while audio is stopped) and
+    /// raises a flag the audio thread honours on its next callback. If a
+    /// callback was mid-update and writes the old peak back after the zeroing,
+    /// the flag makes the next callback clear it, so a stale peak is shown for
+    /// at most one callback.
+    resetInputPeak => fn reset_input_peak(self) {
+        self.input_peak_reset.store(true, Ordering::Release);
+        store_f32(&self.input_peak, 0.0);
+        self.input_peak_hold_frames.store(0, Ordering::Relaxed);
+        self.input_clipped.store(false, Ordering::Relaxed);
     }
 
     /// Get the total number of audio callbacks processed so far
     getCallbackCount => fn get_callback_count(self) -> u64 {
         self.callback_count.load(Ordering::Relaxed)
-    }
-
-    /// Set input gain in dB (-20.0 to +20.0)
-    setInputGain => fn set_input_gain(self, gain_db: f32) {
-        let clamped = gain_db.clamp(-20.0, 20.0);
-        self.input_gain_db.store((clamped * 100.0) as i32, Ordering::Relaxed);
-    }
-
-    /// Get input gain in dB
-    getInputGain => fn get_input_gain(self) -> f32 {
-        self.input_gain_db.load(Ordering::Relaxed) as f32 / 100.0
-    }
-
-    /// Set output volume (0.0 to 1.0)
-    setOutputVolume => fn set_output_volume(self, volume: f32) {
-        self.output_volume.store(encode_volume(volume.clamp(0.0, 1.0)), Ordering::Relaxed);
-    }
-
-    /// Get output volume (0.0 to 1.0)
-    getOutputVolume => fn get_output_volume(self) -> f32 {
-        decode_volume(self.output_volume.load(Ordering::Relaxed))
     }
 }
 
@@ -199,105 +272,37 @@ pub fn create_audio_params() -> AudioParamsHandle {
 // Tests
 // ==============================================================================
 //
-// These run on the native target via `npm run test` (i.e. `cargo test` with
-// `--cfg=web_sys_unstable_apis`). `AudioParams` does its work in plain Rust with
-// `#[wasm_bindgen]` only for JS interop, so it is fully testable natively.
-//
-// `db_level` / `peak_db_level` have no public setters — they are written by
-// `AudioProcessor` using the fixed-point encoding `stored = (db - MIN_DB) * 100`.
-// The tests reach the `pub(crate)` atomics directly to drive the dB getters,
-// mirroring that encoding via the `encode_db` helper.
+// Run on the native target via `npm run test`.
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::Ordering;
-    use std::sync::Arc;
-    use std::thread;
 
-    /// Tolerance for float comparisons. Fixed-point storage resolves to 0.01 dB
-    /// (levels/gain) and 0.001 (linear volume), so 1e-4 is comfortably tight.
-    const EPS: f32 = 1e-4;
-
+    /// Every amplitude setter, at both sides of each boundary: 0.0 and the
+    /// maximum are stored exactly, values past the maximum clamp to it, and
+    /// negative, NaN and infinite values are refused without changing the
+    /// setting.
     #[test]
-    fn test_monitor_volume_roundtrip_and_clamp() {
-        let p = AudioParams::default();
-        for v in [0.0_f32, 0.25, 0.5, 0.75, 1.0] {
-            p.set_monitor_volume(v);
-            assert!((p.get_monitor_volume() - v).abs() < EPS, "monitor volume {v} did not round-trip");
+    fn amplitude_setters_accept_clamp_and_reject_at_their_boundaries() {
+        type Setter = fn(&AudioParams, f32) -> Result<(), InvalidAmplitude>;
+        type Getter = fn(&AudioParams) -> f32;
+        let controls: [(&str, Setter, Getter, f32); 3] = [
+            ("input gain", AudioParams::set_input_gain, AudioParams::get_input_gain, input_gain_max()),
+            ("output volume", AudioParams::set_output_volume, AudioParams::get_output_volume, fader_max()),
+            ("monitor volume", AudioParams::set_monitor_volume, AudioParams::get_monitor_volume, fader_max()),
+        ];
+        for (name, set, get, max) in controls {
+            let p = AudioParams::default();
+            for value in [0.0, 0.5, max] {
+                set(&p, value).unwrap();
+                assert_eq!(get(&p), value, "{name} {value}");
+            }
+            set(&p, max * 1.01).unwrap();
+            assert_eq!(get(&p), max, "{name} above its maximum");
+            set(&p, 0.25).unwrap();
+            for bad in [-1e-6, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                assert!(set(&p, bad).is_err(), "{name} accepted {bad}");
+                assert_eq!(get(&p), 0.25, "{name} changed on a refused {bad}");
+            }
         }
-        // Out-of-range inputs clamp to [0.0, 1.0].
-        p.set_monitor_volume(-0.5);
-        assert!((p.get_monitor_volume() - 0.0).abs() < EPS);
-        p.set_monitor_volume(2.0);
-        assert!((p.get_monitor_volume() - 1.0).abs() < EPS);
-    }
-
-    #[test]
-    fn test_output_volume_roundtrip_and_clamp() {
-        let p = AudioParams::default();
-        for v in [0.0_f32, 0.25, 0.5, 0.75, 1.0] {
-            p.set_output_volume(v);
-            assert!((p.get_output_volume() - v).abs() < EPS, "output volume {v} did not round-trip");
-        }
-        p.set_output_volume(-1.0);
-        assert!((p.get_output_volume() - 0.0).abs() < EPS);
-        p.set_output_volume(5.0);
-        assert!((p.get_output_volume() - 1.0).abs() < EPS);
-    }
-
-    #[test]
-    fn test_input_gain_roundtrip_and_clamp() {
-        let p = AudioParams::default();
-        for g in [-20.0_f32, -12.0, -6.0, 0.0, 6.0, 12.0, 20.0] {
-            p.set_input_gain(g);
-            assert!((p.get_input_gain() - g).abs() < EPS, "input gain {g} did not round-trip");
-        }
-        // Clamp to [-20.0, +20.0] dB.
-        p.set_input_gain(-100.0);
-        assert!((p.get_input_gain() - (-20.0)).abs() < EPS);
-        p.set_input_gain(100.0);
-        assert!((p.get_input_gain() - 20.0).abs() < EPS);
-    }
-
-    #[test]
-    fn test_db_level_conversion_boundaries() {
-        let p = AudioParams::default();
-        // Silence: stored 0 decodes to MIN_DB.
-        p.db_level.store(encode_db(MIN_DB), Ordering::Relaxed);
-        assert!((p.get_db_level() - MIN_DB).abs() < EPS);
-        // Mid-scale.
-        p.db_level.store(encode_db(-30.0), Ordering::Relaxed);
-        assert!((p.get_db_level() - (-30.0)).abs() < EPS);
-        // Unity / full-scale: 0 dB == MAX_DB, the clipping ceiling.
-        p.db_level.store(encode_db(MAX_DB), Ordering::Relaxed);
-        assert!((p.get_db_level() - MAX_DB).abs() < EPS);
-    }
-
-    #[test]
-    fn test_level_percentage_mapping() {
-        let p = AudioParams::default();
-        // -60 dB -> 0%, -30 dB -> 50%, 0 dB -> 100% for both current and peak meters.
-        for (db, pct) in [(MIN_DB, 0.0_f32), (-30.0, 50.0), (MAX_DB, 100.0)] {
-            p.db_level.store(encode_db(db), Ordering::Relaxed);
-            p.peak_db_level.store(encode_db(db), Ordering::Relaxed);
-            assert!((p.get_volume_level() - pct).abs() < EPS, "{db} dB should map to {pct}%");
-            assert!((p.get_peak_level() - pct).abs() < EPS, "{db} dB peak should map to {pct}%");
-        }
-    }
-
-    #[test]
-    fn test_level_percentage_clamps_out_of_range() {
-        let p = AudioParams::default();
-        // Above 0 dB (clipping) clamps to 100%.
-        p.db_level.store(encode_db(10.0), Ordering::Relaxed);
-        p.peak_db_level.store(encode_db(10.0), Ordering::Relaxed);
-        assert!((p.get_volume_level() - 100.0).abs() < EPS);
-        assert!((p.get_peak_level() - 100.0).abs() < EPS);
-        // Below -60 dB clamps to 0%.
-        p.db_level.store(encode_db(-80.0), Ordering::Relaxed);
-        p.peak_db_level.store(encode_db(-80.0), Ordering::Relaxed);
-        assert!((p.get_volume_level() - 0.0).abs() < EPS);
-        assert!((p.get_peak_level() - 0.0).abs() < EPS);
     }
 }
-

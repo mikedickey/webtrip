@@ -17,6 +17,7 @@ const ORDER: { slug: string; title: string }[] = [
   { slug: "getting-started", title: "Getting started" },
   { slug: "architecture", title: "Architecture" },
   { slug: "channel-model", title: "Channel model" },
+  { slug: "audio-levels", title: "Audio levels" },
   { slug: "browser-support", title: "Browser support" },
 ];
 

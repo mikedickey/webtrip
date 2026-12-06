@@ -13,7 +13,7 @@
 //! `net_out: &mut []` means nothing is sent.
 
 use crate::audio::dsp::{
-    apply_gain, conform_interleaved_channels, interleave_planar, map_to_output, max_channel_rms, FixedSide,
+    apply_gain, conform_interleaved_channels, interleave_planar, map_to_output, ramp_at, sample_peak, FixedSide,
     StreamResampler,
 };
 use crate::limits::{MAX_DEVICE_SAMPLE_RATE, MAX_WIRE_CHANNELS, MIN_DEVICE_SAMPLE_RATE};
@@ -97,6 +97,11 @@ pub struct MixLayout {
 }
 
 /// Per-callback control values, already decoded from the shared atomics.
+///
+/// Each is a linear multiplier ≥ 0: 0.0 is silence and 1.0 leaves the signal
+/// unchanged. When a value differs from the previous `render`'s, the engine
+/// ramps to it across the block rather than jumping (see
+/// `docs/audio-levels.md`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MixControls {
     /// Linear gain applied to the capture.
@@ -110,8 +115,9 @@ pub struct MixControls {
 /// What a `render` call measured, for the caller to publish.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct MixMeters {
-    /// The loudest captured channel's RMS after input gain (linear).
-    pub input_rms: f32,
+    /// The capture's sample peak after input gain, across every channel
+    /// (linear; may exceed 1.0).
+    pub input_peak: f32,
 }
 
 /// A captured device stream, planar: `planar[ch * frames + frame]`.
@@ -208,6 +214,10 @@ pub struct SimpleMixer {
     recv_resampler: Option<StreamResampler>,
     /// The peer stream converted to the device rate, at wire width.
     recv_native: Vec<f32>,
+    /// The controls the previous `render` ended on, where this one's ramps
+    /// start. `None` after `prepare`, so the first block starts at its own
+    /// controls instead of fading in.
+    applied: Option<MixControls>,
 }
 
 impl SimpleMixer {
@@ -273,6 +283,7 @@ impl MixEngine for SimpleMixer {
                 _ => return Err(rates),
             }
         };
+        self.applied = None;
         let device_frames = layout.max_frames;
         self.send_native = vec![0.0; device_frames * wire_channels];
         self.recv_native = vec![0.0; device_frames * wire_channels];
@@ -289,8 +300,9 @@ impl MixEngine for SimpleMixer {
         Ok(())
     }
 
-    /// Gain → peak RMS → interleave once → conform to wire width → map remote
-    /// and monitor onto the output width → sum, scale, clamp.
+    /// Gain → sample peak → interleave once → conform to wire width → map
+    /// remote and monitor onto the output width → sum and scale. Every control
+    /// ramps from the previous block's value; nothing is clamped.
     fn render(&mut self, controls: &MixControls, io: &mut MixIo<'_, '_>) -> MixMeters {
         let (Some(input), Some(output)) = (io.device_in.first(), io.device_out.first_mut()) else {
             return MixMeters::default();
@@ -306,10 +318,12 @@ impl MixEngine for SimpleMixer {
         ensure_len(&mut self.remote_mapped, mapped_len);
         ensure_len(&mut self.monitor_mapped, mapped_len);
 
-        apply_gain(input.planar, controls.input_gain, &mut self.gained);
-        // The loudest captured channel, not the average: a single hot channel
-        // must still show on the meter.
-        let input_rms = max_channel_rms(&self.gained, in_channels, frames);
+        let from = self.applied.unwrap_or(*controls);
+        self.applied = Some(*controls);
+
+        apply_gain(&input.planar[..captured_len], frames, from.input_gain, controls.input_gain, &mut self.gained);
+        // Across every channel: a single hot channel must still show on the meter.
+        let input_peak = sample_peak(&self.gained[..captured_len]);
 
         interleave_planar(&self.gained, in_channels, frames, &mut self.captured_interleaved[..captured_len]);
 
@@ -410,15 +424,17 @@ impl MixEngine for SimpleMixer {
         );
 
         let out_len = output.planar.len().min(mapped_len);
+        let monitoring = from.monitor_volume > 0.0 || controls.monitor_volume > 0.0;
         for i in 0..out_len {
+            let frame = i % frames;
             let mut sample = self.remote_mapped[i];
-            if controls.monitor_volume > 0.0 {
-                sample += self.monitor_mapped[i] * controls.monitor_volume;
+            if monitoring {
+                sample += self.monitor_mapped[i] * ramp_at(from.monitor_volume, controls.monitor_volume, frame, frames);
             }
-            output.planar[i] = (sample * controls.output_volume).clamp(-1.0, 1.0);
+            output.planar[i] = sample * ramp_at(from.output_volume, controls.output_volume, frame, frames);
         }
 
-        MixMeters { input_rms }
+        MixMeters { input_peak }
     }
 }
 
@@ -513,7 +529,7 @@ mod tests {
             assert!((output[f] - (REMOTE + L * MONITOR)).abs() < EPS, "plane 0 frame {f}");
             assert!((output[FRAMES + f] - (REMOTE + R * MONITOR)).abs() < EPS, "plane 1 frame {f}");
         }
-        assert!((meters.input_rms - 0.5).abs() < EPS, "meter is the loudest channel, got {}", meters.input_rms);
+        assert_eq!(meters.input_peak, 0.5, "meter is the loudest channel");
     }
 
     /// The absent-network contract: empty `net_in` is silence (output is the
@@ -537,6 +553,43 @@ mod tests {
             );
             assert!(output.iter().all(|&s| (s - LEVEL).abs() < EPS), "monitor only: {output:?}");
         }
+    }
+
+    /// Mono peer stream through a mono device with no capture, under `output_volume`.
+    fn render_peer(mixer: &mut SimpleMixer, output_volume: f32, remote: f32) -> Vec<f32> {
+        let input = vec![0.0; FRAMES];
+        let peer = vec![remote; FRAMES];
+        let mut output = vec![-99.0; FRAMES];
+        mixer.render(
+            &MixControls { input_gain: 1.0, monitor_volume: 0.0, output_volume },
+            &mut MixIo {
+                device_in: &[DeviceIn { planar: &input, channels: 1 }],
+                device_out: &mut [DeviceOut { planar: &mut output, channels: 1 }],
+                net_in: &[NetIn { interleaved: &peer, channels: 1 }],
+                net_out: &mut [],
+            },
+        );
+        output
+    }
+
+    /// The output stage per `docs/audio-levels.md`: the first block after
+    /// `prepare` starts at its own controls (no fade-in), boost is not clamped
+    /// at full scale, a change ramps across the next block and ends exactly on
+    /// the new value, and unity then passes the peer bit-for-bit.
+    #[test]
+    fn render_ramps_output_changes_and_never_clamps() {
+        const PEER: f32 = 0.75;
+        let mut mixer = prepared(1);
+
+        let boosted = render_peer(&mut mixer, 2.0, PEER);
+        assert!(boosted.iter().all(|&s| s == PEER * 2.0), "first block, no fade-in or clamp: {boosted:?}");
+
+        let ramp = render_peer(&mut mixer, 1.0, PEER);
+        assert!(ramp.windows(2).all(|w| w[0] > w[1]), "a change must ramp, not jump: {ramp:?}");
+        assert!(ramp[0] < PEER * 2.0, "the ramp starts stepping on the first frame");
+        assert_eq!(ramp[FRAMES - 1], PEER, "the ramp ends exactly on the new value");
+
+        assert_eq!(render_peer(&mut mixer, 1.0, PEER), vec![PEER; FRAMES], "unity is transparent");
     }
 
     // --- rate conversion -----------------------------------------------------

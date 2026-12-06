@@ -4,6 +4,8 @@
 //! use `stream`. Nothing here may depend on `web-sys` or `js-sys`.
 
 pub(crate) mod dsp;
+/// Linear amplitude ↔ dB conversions and the ranges of the amplitude controls and meters.
+pub mod level;
 pub mod mixer;
 /// Atomic level, gain and meter state shared between the control and audio threads.
 pub mod params;

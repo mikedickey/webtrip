@@ -8,7 +8,8 @@ import {
   type SessionState,
 } from "../../lib/webtrip";
 import LevelMeter from "./LevelMeter";
-import Slider from "./Slider";
+import { Fader, Trim } from "./Slider";
+import { levelsFor } from "./levels";
 import StatsPanel from "./StatsPanel";
 import {
   defaultSettings,
@@ -159,8 +160,12 @@ export default function Demo() {
   // switching back to a multi-channel device restores the choice.
   const [captureMode, setCaptureMode] = useState<CaptureMode | null>(null);
 
-  const [inputGain, setInputGain] = useState(0);
-  const [outputVolume, setOutputVolume] = useState(100);
+  // Linear amplitudes, as the engine and the saved settings carry them.
+  // `trimGain` is the trim's setting, which muting leaves untouched so
+  // unmuting restores it; the engine is given 0 while `inputMuted`.
+  const [trimGain, setTrimGain] = useState(1);
+  const [inputMuted, setInputMuted] = useState(false);
+  const [outputVolume, setOutputVolume] = useState(1);
   const [monitorVolume, setMonitorVolume] = useState(0);
 
   const [showIosPrompt, setShowIosPrompt] = useState(false);
@@ -185,12 +190,13 @@ export default function Demo() {
     setEcho(s.echo);
     setNoise(s.noise);
     setCaptureMode(s.captureMode);
-    setInputGain(s.inputGain);
+    setTrimGain(s.inputGain);
+    setInputMuted(s.inputMuted);
     setOutputVolume(s.outputVolume);
     setMonitorVolume(s.monitorVolume);
-    eng.params.setInputGain(s.inputGain);
-    eng.params.setOutputVolume(s.outputVolume / 100);
-    eng.params.setMonitorVolume(s.monitorVolume / 100);
+    eng.params.setInputGain(s.inputMuted ? 0 : s.inputGain);
+    eng.params.setOutputVolume(s.outputVolume);
+    eng.params.setMonitorVolume(s.monitorVolume);
   };
 
   // Persist on every change, but only once the saved settings have been
@@ -200,12 +206,12 @@ export default function Demo() {
     saveSettings({
       serverHost, serverPort, clientName, transportChoice,
       inputDeviceId, outputDeviceId, agc, echo, noise, captureMode,
-      inputGain, outputVolume, monitorVolume,
+      inputGain: trimGain, inputMuted, outputVolume, monitorVolume,
     });
   }, [
     phase, serverHost, serverPort, clientName, transportChoice,
     inputDeviceId, outputDeviceId, agc, echo, noise, captureMode,
-    inputGain, outputVolume, monitorVolume,
+    trimGain, inputMuted, outputVolume, monitorVolume,
   ]);
 
   // Bumped by the retry button on the engine-error screen; getDemoEngine()
@@ -239,7 +245,7 @@ export default function Demo() {
         if (cancelled) return;
         setEngine(eng);
         setDevices(devs);
-        applySettings(eng, resolveSettings(loadSavedSettings(), devs));
+        applySettings(eng, resolveSettings(loadSavedSettings(), devs, levelsFor(eng.m)));
         setPhase("ready");
       } catch (error) {
         console.error(error);
@@ -441,6 +447,7 @@ export default function Demo() {
     );
   }
 
+  const levels = levelsFor(engine.m);
   const shownCaptureMode = effectiveCaptureMode(inputDeviceChannels ?? null, captureMode);
   const deviceChannelsKnown = inputDeviceChannels !== undefined && outputDeviceChannels !== undefined;
   const statusLabel = connected
@@ -644,37 +651,39 @@ export default function Demo() {
 
         <div className="section-header">Gain Controls</div>
         <div className="sliders-container">
-          <Slider
+          <Trim
             label="Input Gain"
-            min={-20}
-            max={20}
-            value={inputGain}
-            display={`${inputGain >= 0 ? "+" : ""}${inputGain.toFixed(1)} dB`}
+            levels={levels}
+            value={trimGain}
+            defaultValue={1}
+            muted={inputMuted}
             onChange={(v) => {
-              setInputGain(v);
-              engine.params.setInputGain(v);
+              setTrimGain(v);
+              if (!inputMuted) engine.params.setInputGain(v);
+            }}
+            onToggleMute={() => {
+              setInputMuted(!inputMuted);
+              engine.params.setInputGain(inputMuted ? trimGain : 0);
             }}
           />
-          <Slider
+          <Fader
             label="Output Volume"
-            min={0}
-            max={100}
+            levels={levels}
             value={outputVolume}
-            display={`${Math.round(outputVolume)}%`}
+            defaultValue={1}
             onChange={(v) => {
               setOutputVolume(v);
-              engine.params.setOutputVolume(v / 100);
+              engine.params.setOutputVolume(v);
             }}
           />
-          <Slider
+          <Fader
             label="Monitor"
-            min={0}
-            max={100}
+            levels={levels}
             value={monitorVolume}
-            display={monitorVolume === 0 ? "Off" : `${Math.round(monitorVolume)}%`}
+            defaultValue={0}
             onChange={(v) => {
               setMonitorVolume(v);
-              engine.params.setMonitorVolume(v / 100);
+              engine.params.setMonitorVolume(v);
             }}
           />
         </div>

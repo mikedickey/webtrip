@@ -380,6 +380,17 @@
   box-shadow: 0 0 15px var(--accent-glow);
 }
 
+/* The input trim's mute button, in the slider header. */
+.toggle-btn-compact.mute-btn {
+  margin-left: auto;
+  margin-right: 8px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+
 .toggle-btn-compact:disabled {
   opacity: 0.6;
   cursor: not-allowed;
@@ -487,6 +498,21 @@
   font-size: 8px;
   color: var(--text-muted);
   margin-top: 1px;
+}
+
+/* 0 dBFS: full scale, where the wire and the device clip. */
+.scale-marker.unity::before {
+  height: 7px;
+  background: var(--text-secondary);
+}
+
+.scale-marker.unity .marker-label {
+  color: var(--text-secondary);
+}
+
+.meter-container,
+.peak-db-display {
+  cursor: pointer;
 }
 
 /* Meter container */
