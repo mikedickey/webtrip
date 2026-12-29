@@ -24,8 +24,8 @@ serde_json = "1.0"
 serde_repr = "0.1"  # For numeric enum serialization
 serde-wasm-bindgen = { version = "0.6", optional = true }
 tsify-next = { version = "0.5", features = ["js"], optional = true }  # TypeScript type generation
-wasm-bindgen = { version = "0.2.106", optional = true }
-wasm-bindgen-futures = { version = "0.4.56", optional = true }
+wasm-bindgen = { version = "=0.2.126", optional = true }
+wasm-bindgen-futures = { version = "=0.4.76", optional = true }
 
 # Native builds need their own TLS stack for https:// (on wasm32 the browser's
 # fetch provides it, and reqwest ignores these features there).
