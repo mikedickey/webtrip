@@ -33,11 +33,11 @@ coverage = ["dep:minicov"]
 console_error_panic_hook = "0.1.7"
 # Supplies the LLVM profiler runtime (we build with `-Zno-profiler-runtime`) and
 # a `capture_coverage` sink. Only compiled under the `coverage` feature.
-minicov = { version = "0.3.8", optional = true }
+minicov = { version = "=0.3.9", optional = true }
 log = "0.4"
-js-sys = "0.3.83"
-wasm-bindgen = "0.2.106"
-wasm-bindgen-futures = "0.4.56"
+js-sys = "=0.3.103"
+wasm-bindgen = "=0.2.126"
+wasm-bindgen-futures = "=0.4.76"
 
 webtrip-core = { path = "../core", version = "0.2.5", features = ["wasm"] }
 webtrip-api = { path = "../api", version = "0.2.5", features = ["wasm"] }
@@ -45,7 +45,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde-wasm-bindgen = "0.6"
 
-web-sys = { version = "0.3.83", features = [
+web-sys = { version = "=0.3.103", features = [
   # AudioContext and worklet
   "AudioContext",
   "AudioContextOptions",
@@ -145,4 +145,4 @@ web-sys = { version = "0.3.83", features = [
 
 [dev-dependencies]
 # Must stay paired with the wasm-bindgen version in Cargo.lock (0.2.N ↔ 0.3.(N-50)).
-wasm-bindgen-test = "0.3.81"
+wasm-bindgen-test = "=0.3.76"
