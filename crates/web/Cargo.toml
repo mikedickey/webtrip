@@ -144,4 +144,5 @@ web-sys = { version = "0.3.83", features = [
 ] }
 
 [dev-dependencies]
-wasm-bindgen-test = "0.3"
+# Must stay paired with the wasm-bindgen version in Cargo.lock (0.2.N ↔ 0.3.(N-50)).
+wasm-bindgen-test = "0.3.81"
