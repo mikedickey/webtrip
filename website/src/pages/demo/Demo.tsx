@@ -161,8 +161,8 @@ export default function Demo() {
   const [captureMode, setCaptureMode] = useState<CaptureMode | null>(null);
 
   // Linear amplitudes, as the engine and the saved settings carry them.
-  // `trimGain` is the trim's setting, which muting leaves untouched so
-  // unmuting restores it; the engine is given 0 while `inputMuted`.
+  // Trim and mute are independent engine params: mute zeroes the send path
+  // after metering, so the input meters keep reading while muted.
   const [trimGain, setTrimGain] = useState(1);
   const [inputMuted, setInputMuted] = useState(false);
   const [outputVolume, setOutputVolume] = useState(1);
@@ -194,7 +194,8 @@ export default function Demo() {
     setInputMuted(s.inputMuted);
     setOutputVolume(s.outputVolume);
     setMonitorVolume(s.monitorVolume);
-    eng.params.setInputGain(s.inputMuted ? 0 : s.inputGain);
+    eng.params.setInputGain(s.inputGain);
+    eng.params.setInputMuted(s.inputMuted);
     eng.params.setOutputVolume(s.outputVolume);
     eng.params.setMonitorVolume(s.monitorVolume);
   };
@@ -659,11 +660,12 @@ export default function Demo() {
             muted={inputMuted}
             onChange={(v) => {
               setTrimGain(v);
-              if (!inputMuted) engine.params.setInputGain(v);
+              engine.params.setInputGain(v);
             }}
             onToggleMute={() => {
-              setInputMuted(!inputMuted);
-              engine.params.setInputGain(inputMuted ? trimGain : 0);
+              const next = !inputMuted;
+              setInputMuted(next);
+              engine.params.setInputMuted(next);
             }}
           />
           <Fader

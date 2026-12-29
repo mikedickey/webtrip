@@ -93,8 +93,10 @@ code. The rules:
 - **An amplitude setting (gain, volume, monitor, any level) is one `f32`
   linear multiplier.** 0.0 gives exact silence and 1.0 is bit-for-bit
   transparent. Values must be finite and ≥ 0, clamped to the control's
-  maximum. Mute is 0.0 at the engine and in APIs, not a separate flag; a UI
-  may persist its own boolean mute switch beside the level.
+  maximum. Input mute is a separate atomic bool (`setInputMuted` /
+  `getInputMuted`): while muted, meters still read the post-gain capture and
+  the engine sends silent frames so the hub connection stays intact. Do not
+  fake mute by writing 0.0 into input gain.
 - **Never use integers for amplitude.** That rules out percent, ×1000 and
   dB×100. Share the value with the audio thread as `f32` bits in an
   `AtomicU32`.

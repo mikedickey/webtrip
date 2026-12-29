@@ -97,12 +97,15 @@ from the `f32`.
 
 ### Mute
 
-**Mute is 0.0.** There is no separate mute flag in an API, and the engine
-sees only the value currently in effect. A UI with a mute button keeps the
-level and the mute switch as two independent settings, and applies 0.0 while
-muted. It may persist the level and a boolean `muted` flag together, so a
-reload while muted still restores the level on unmute. The flag belongs to
-the UI; it never reaches an API or the engine.
+**Input mute is a separate engine flag** (`setInputMuted` / `getInputMuted` on
+`AudioParams`), not “gain = 0.0”. While muted, the engine still applies the
+trim, updates the input meters from the post-gain capture, then zeroes the
+capture path (network send and local monitor of the capture) so the hub keeps
+receiving timed silent packets. The trim setting is left unchanged; unmute
+restores the audible path without rewriting gain.
+
+Output and monitor faders still reach silence at 0.0 — those are levels, not
+a mute switch.
 
 ### Smoothing
 
@@ -117,7 +120,8 @@ ends in exact silence and a ramp to 1.0 ends as a true no-op.
 
 | Control | Kind | Range (dB) | Range (linear) | Default |
 |---|---|---|---|---|
-| Input gain | trim + mute | −24 … +24, or muted | 0.0, or 0.0631 … 15.85 | 0 dB (1.0) |
+| Input gain | trim | −24 … +24 | 0.0631 … 15.85 (API also accepts 0.0) | 0 dB (1.0) |
+| Input mute | mute switch | muted / unmuted | `true` / `false` | unmuted |
 | Output volume | fader | −∞ … +6 | 0.0 … 1.995 | 0 dB (1.0) |
 | Monitor level | fader | −∞ … +6 | 0.0 … 1.995 | −∞ (0.0, off) |
 
@@ -163,12 +167,11 @@ Input gain works like the trim or pre-gain on a DAW or digital mixer
 channel:
 
 - It is linear in dB from −24 to +24 dB, centered on 0 dB, in 0.5 dB steps.
-- It doesn't reach −∞. A separate **mute** button silences the input
-  (amplitude 0.0) and restores the trim's setting when released, including
-  after a reload.
+- It doesn't reach −∞. A separate **mute** button calls `setInputMuted`
+  and leaves the trim's setting alone, including after a reload.
 - The readout format is the same as the fader's. When muted it says `Muted`.
-- The trim can still be moved while muted; unmuting applies its current
-  setting.
+- The trim can still be moved while muted; the meters keep reflecting the
+  current trim, and unmuting restores the audible path at that setting.
 - Double-clicking the trim resets it to 0 dB.
 
 ### Display precision
