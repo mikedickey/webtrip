@@ -23,8 +23,8 @@ export interface DeviceSettings {
   // null until the user picks one: the default depends on the input device.
   captureMode: CaptureMode | null;
   // Linear amplitudes (docs/audio-levels.md): never dB or percent. `inputGain`
-  // is the trim's setting (> 0) and is kept while muted; `inputMuted` is the
-  // UI's mute switch. The engine is given 0 while muted.
+  // is the trim's setting; `inputMuted` is the engine mute switch (meters keep
+  // reading while muted). Both are persisted independently.
   inputGain: number;
   inputMuted: boolean;
   outputVolume: number;

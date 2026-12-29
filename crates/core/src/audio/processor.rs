@@ -177,9 +177,10 @@ impl AudioProcessor {
         })
     }
 
-    /// Run one audio callback: apply input gain, write the capture to the
-    /// send ring, pop peer audio from the regulator, mix peer and monitor into
-    /// `output`, and publish the input meters to [`AudioParams`].
+    /// Run one audio callback: apply input gain, meter the capture, optionally
+    /// mute it, write the (possibly silent) capture to the send ring, pop peer
+    /// audio from the regulator, mix peer and monitor into `output`, and
+    /// publish the input meters to [`AudioParams`].
     ///
     /// Call from the audio thread only (it is the regulator's consumer and
     /// the ring's producer). Real-time safe while each call stays within
@@ -207,6 +208,7 @@ impl AudioProcessor {
 
         let controls = MixControls {
             input_gain: load_f32(&self.params.input_gain),
+            input_muted: self.params.get_input_muted(),
             monitor_volume: load_f32(&self.params.monitor_volume),
             output_volume: load_f32(&self.params.output_volume),
         };
@@ -551,6 +553,55 @@ mod tests {
         let mut wire = vec![0.0f32; FRAMES];
         assert!(ring.read(&mut wire), "the whole oversized callback must reach the ring");
         assert!(wire.iter().all(|&s| (s - LEVEL).abs() < EPS));
+    }
+
+    /// Input mute zeroes what the ring (and local monitor) see, after the
+    /// meter has already measured the post-gain capture — so a live-room
+    /// self-mute or admin remote mute keeps the hub's packet clock and the
+    /// local input meters intact. Run two muted callbacks: the first may
+    /// still be ramping to silence; the second must be exact zeros on the wire.
+    #[test]
+    fn test_process_input_mute_zeroes_send_and_keeps_meter() {
+        const FRAMES: usize = 128;
+        const LEVEL: f32 = 0.4;
+        const MONITOR: f32 = 0.5;
+
+        let params: &'static AudioParams = Box::leak(Box::new(AudioParams::default()));
+        params.set_monitor_volume(MONITOR).unwrap();
+        params.set_input_muted(true);
+
+        let mut ring = RingBuffer::new();
+        ring.set_wire_format(1);
+        let mut processor = networked_processor(params, &mut ring);
+
+        let input = planar_capture(&[LEVEL], FRAMES);
+        let mut output = vec![-99.0f32; FRAMES];
+        assert!(processor.process(&input, 1, &mut output, 1, 0.0));
+        assert!(processor.process(&input, 1, &mut output, 1, 0.0));
+
+        assert!(
+            params.get_input_level() > 0.0,
+            "the meter must still read the unmuted post-gain capture, got {}",
+            params.get_input_level()
+        );
+        assert!(
+            (params.get_input_peak() - LEVEL).abs() < EPS,
+            "peak hold must reflect the input level {LEVEL}, got {}",
+            params.get_input_peak()
+        );
+
+        // Discard the first (possibly ramping) quantum; the second must be silence.
+        let mut wire = vec![-99.0f32; FRAMES];
+        assert!(ring.read(&mut wire));
+        assert!(ring.read(&mut wire), "muted capture must still produce wire frames");
+        assert!(
+            wire.iter().all(|&s| s == 0.0),
+            "a fully-muted quantum must write exact zeros to the ring"
+        );
+        assert!(
+            output.iter().all(|&s| s == 0.0),
+            "mute also silences the local monitor of the capture"
+        );
     }
 
     /// The meter is measured after input gain and the clip light is a latch:

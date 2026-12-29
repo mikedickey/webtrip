@@ -71,6 +71,9 @@ fn set_amplitude(atomic: &AtomicU32, value: f32, max: f32) -> Result<(), Invalid
 pub struct AudioParams {
     /// Input gain, linear.
     pub(crate) input_gain: AtomicU32,
+    /// When true, the capture path is zeroed after metering: silent frames
+    /// still go to the network, and local meters keep reading the input.
+    pub(crate) input_muted: AtomicBool,
     /// Output volume, linear; scales the peer stream and the monitor together.
     pub(crate) output_volume: AtomicU32,
     /// Monitor (hear yourself) level, linear; 0.0 is off.
@@ -97,6 +100,7 @@ impl Default for AudioParams {
     fn default() -> Self {
         Self {
             input_gain: AtomicU32::new(1.0f32.to_bits()),
+            input_muted: AtomicBool::new(false),
             output_volume: AtomicU32::new(1.0f32.to_bits()),
             monitor_volume: AtomicU32::new(0.0f32.to_bits()),
             input_level: AtomicU32::new(0.0f32.to_bits()),
@@ -185,6 +189,21 @@ audio_param_methods! {
     /// Get the input gain (linear).
     getInputGain => fn get_input_gain(self) -> f32 {
         load_f32(&self.input_gain)
+    }
+
+    /// Mute or unmute the capture path after metering.
+    ///
+    /// While muted, the engine still applies input gain and updates the input
+    /// meters, then sends silent frames (and silences the local monitor of the
+    /// capture) so the hub connection and timing stay intact. The trim setting
+    /// in [`set_input_gain`](Self::set_input_gain) is left unchanged.
+    setInputMuted => fn set_input_muted(self, muted: bool) {
+        self.input_muted.store(muted, Ordering::Relaxed);
+    }
+
+    /// Whether the capture path is muted after metering.
+    getInputMuted => fn get_input_muted(self) -> bool {
+        self.input_muted.load(Ordering::Relaxed)
     }
 
     /// Set the output volume: a linear multiplier, 0.0 (silent) up to +6 dB
