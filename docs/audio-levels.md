@@ -187,10 +187,31 @@ place. Controls snap to their step size. They never show the raw value.
 **Meters show dBFS: decibels relative to full scale, where 0 dBFS is a
 sample of ±1.0.**
 
-- **They measure sample peak.** A meter's level is the largest absolute
-  sample value seen, across all channels and samples, since its last update.
+- **They measure sample peak, per channel.** A channel's level is the largest
+  absolute sample value seen on it since its last update.
   This matches the default input meters in DAWs. A meter that measures
   anything else (RMS, LUFS) must say so in its label, e.g. "RMS".
+- **Two streams are metered, on `AudioParams`,** and they share no state:
+  - *Input* reads the capture after input gain and before mute. When it is sent
+    with fewer channels than it was captured with, the meter reads the mixdown:
+    a stereo capture sent as mono is one channel, at the level of the average.
+    A channel that clips before the mixdown lights the clip indicator only if
+    the average reaches full scale too.
+  - *Output* reads the final mix sent to the output device: peer stream plus
+    monitor, after the output and monitor volumes.
+- **Each channel has its own level, peak hold and clip latch.** The input
+  methods are below; the output ones have `Output` in place of `Input`.
+
+  | Reading | One channel (counted from 0) | Whole stream |
+  |---|---|---|
+  | Bar level | `getInputChannelLevel(ch)` | `getInputLevel()`: loudest channel |
+  | Peak hold | `getInputChannelPeak(ch)` | `getInputPeak()`: highest channel |
+  | Clip latch | `getInputChannelClipped(ch)` | `getInputClipped()`: any channel |
+  | Reset peak and clip | | `resetInputPeak()`: every channel |
+
+  `getInputMeterChannels()` is the stream's current channel count (0 before
+  audio first runs). It follows the device and the connection, so read it each
+  time you draw. A channel that goes away loses its reading and clip latch.
 - **They report linear amplitude.** The engine publishes meter readings as
   `f32` linear amplitudes, like every other amplitude in an API. The UI
   converts them to dBFS for display.
@@ -202,22 +223,27 @@ sample of ±1.0.**
     rate), not from a count of callbacks.
   - Readings below −120 dBFS are set to exactly 0.0 (−∞), so a falling meter
     never decays into subnormal floats.
+  - Readings stop at +60 dBFS, so an infinite sample from a peer can't hold a
+    meter up forever.
 - **The clip indicator** lights when any sample's magnitude reaches 1.0
-  (0 dBFS). It latches until the user resets it by clicking the meter or the
-  peak readout. That click also resets the peak hold.
+  (0 dBFS). Each channel has its own. It latches until the user resets it by
+  clicking the stream's bars or peak readout, which clears every channel of
+  that stream and its peak hold.
+- **Layout:** one bar per channel, a hairline apart, over a single dBFS scale
+  however many bars there are.
 - **Scale:** −60 dBFS to +6 dBFS. The space above 0 exists because WebTrip's
   `f32` signal can legitimately exceed full scale before the device or wire
   clips it. Readings below −60 dBFS show as `−∞`.
-- **Readout:** the held peak in dBFS to one decimal place, `−∞` below the
-  scale.
-- **Zones:** an input meter's colors say what a reading means, so users don't
+- **Readout:** the stream's highest held peak in dBFS to one decimal place,
+  `−∞` below the scale.
+- **Zones:** a meter's colors say what a reading means, so users don't
   need to know which dBFS values are good. The bar's colors are pinned to
   dBFS positions, and a faint strip shows them before any signal arrives. The
   readout takes the zone's color and names it, so color is never the only cue.
 
   | Zone | Peak (dBFS) | Meaning |
   |---|---|---|
-  | quiet | below −30 | noise floor will dominate; raise input trim |
+  | quiet | below −30 | noise floor will dominate; on an input, raise the trim |
   | low | −30 to −18 | usable, could be hotter |
   | good | −18 to −6 | target: headroom for louder moments |
   | hot | −6 to 0 | little headroom |

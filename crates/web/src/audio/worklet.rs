@@ -172,11 +172,13 @@ pub fn create_worklet_node_with_flag(
     output_channel_count.push(&JsValue::from(output_channels as u32));
     options.set_output_channel_count(&output_channel_count);
 
-    // Pass module, memory, processor handle, and optionally the ring buffer flag pointer
+    // Pass module, memory, processor handle, input channel count, and optionally
+    // the ring buffer flag pointer
     let processor_options = js_sys::Array::new();
     processor_options.push(&wasm_bindgen::module());
     processor_options.push(&wasm_bindgen::memory());
     processor_options.push(&ProcessorHandle::new(process).into_raw_ptr().into());
+    processor_options.push(&JsValue::from(input_channels as u32));
 
     if let Some(flag_ptr) = ring_buffer_flag_ptr {
         processor_options.push(&JsValue::from_f64(flag_ptr as f64));

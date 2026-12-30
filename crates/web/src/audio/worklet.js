@@ -4,10 +4,11 @@
 registerProcessor("WasmProcessor", class WasmProcessor extends AudioWorkletProcessor {
     constructor(options) {
         super();
-        let [module, memory, handle, hasFlagPtr] = options.processorOptions;
+        let [module, memory, handle, inputChannelCount, hasFlagPtr] = options.processorOptions;
         bindgen.initSync({ module, memory });
         this.processor = bindgen.ProcessorHandle.from_raw_ptr(handle);
         this.stopped = false;
+        this.inputChannelCount = inputChannelCount;
         this.frames = this.processor.frames_per_quantum();
         this.channelCapacity = this.processor.channel_capacity();
         this.memory = memory;
@@ -70,7 +71,10 @@ registerProcessor("WasmProcessor", class WasmProcessor extends AudioWorkletProce
         // Copy every input channel plane the browser actually delivered this
         // callback into the corresponding WASM scratch view.
         const inputChannels = inputs[0] || [];
-        const inChannels = inputChannels.length || 1;
+        // An input with no active source delivers no planes. Render silence at
+        // the node's own width then, so the capture does not appear to narrow
+        // (which would clear the other channels' meters and clip lights).
+        const inChannels = inputChannels.length || this.inputChannelCount;
         for (let ch = 0; ch < inChannels; ch++) {
             const chan = inputChannels[ch];
             if (chan) {

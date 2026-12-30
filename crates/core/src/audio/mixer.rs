@@ -13,10 +13,10 @@
 //! `net_out: &mut []` means nothing is sent.
 
 use crate::audio::dsp::{
-    apply_gain, conform_interleaved_channels, interleave_planar, map_to_output, ramp_at, sample_peak, FixedSide,
+    apply_gain, channel_peaks, conform_interleaved_channels, interleave_planar, map_to_output, ramp_at, FixedSide,
     StreamResampler,
 };
-use crate::limits::{MAX_DEVICE_SAMPLE_RATE, MAX_WIRE_CHANNELS, MIN_DEVICE_SAMPLE_RATE};
+use crate::limits::{MAX_DEVICE_CHANNELS, MAX_DEVICE_SAMPLE_RATE, MAX_WIRE_CHANNELS, MIN_DEVICE_SAMPLE_RATE};
 
 /// Why a mixer could not be set up: a layout refused by
 /// [`MixEngine::prepare`], or (the `Regulator*` variants) a regulator that
@@ -109,18 +109,30 @@ pub struct MixControls {
     /// When true, the capture is zeroed after the input meter is measured, so
     /// meters keep reading while the send path and local monitor go silent.
     pub input_muted: bool,
+    /// How many channels the capture is sent as. When that is fewer than it
+    /// has, the input meter reads it mapped to this width, so a stereo capture
+    /// sent as mono meters as the one signal the peer hears.
+    pub send_channels: usize,
     /// Linear level of the local monitor in the output.
     pub monitor_volume: f32,
     /// Linear level of the whole output.
     pub output_volume: f32,
 }
 
+/// One linear sample peak per channel of a device stream (may exceed 1.0).
+/// Entries past the stream's last channel are 0.0.
+pub type ChannelPeaks = [f32; MAX_DEVICE_CHANNELS as usize];
+
 /// What a `render` call measured, for the caller to publish.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct MixMeters {
-    /// The capture's sample peak after input gain, across every channel
-    /// (linear; may exceed 1.0).
-    pub input_peak: f32,
+    /// The sample peak of each channel of the capture, after input gain and
+    /// before mute: `min(capture channels, send_channels)` of them (see
+    /// [`MixControls::send_channels`]).
+    pub input_peaks: ChannelPeaks,
+    /// Each channel's sample peak in what was written to the output device,
+    /// after every volume.
+    pub output_peaks: ChannelPeaks,
 }
 
 /// A captured device stream, planar: `planar[ch * frames + frame]`.
@@ -205,6 +217,8 @@ pub struct SimpleMixer {
     /// The gained capture converted to interleaved once, shared by the network
     /// send and the monitor mix.
     captured_interleaved: Vec<f32>,
+    /// The capture mapped to a narrower send width for metering (planar).
+    input_mapped: Vec<f32>,
     /// The peer stream mapped onto the output device's channels (planar).
     remote_mapped: Vec<f32>,
     /// The local monitor mapped onto the output device's channels (planar).
@@ -230,10 +244,11 @@ impl SimpleMixer {
     }
 
     #[cfg(test)]
-    fn scratch_lens(&self) -> [usize; 4] {
+    fn scratch_lens(&self) -> [usize; 5] {
         [
             self.gained.len(),
             self.captured_interleaved.len(),
+            self.input_mapped.len(),
             self.remote_mapped.len(),
             self.monitor_mapped.len(),
         ]
@@ -294,6 +309,7 @@ impl MixEngine for SimpleMixer {
         for buf in [
             &mut self.gained,
             &mut self.captured_interleaved,
+            &mut self.input_mapped,
             &mut self.remote_mapped,
             &mut self.monitor_mapped,
         ] {
@@ -303,9 +319,9 @@ impl MixEngine for SimpleMixer {
         Ok(())
     }
 
-    /// Gain → sample peak → interleave once → conform to wire width → map
-    /// remote and monitor onto the output width → sum and scale. Every control
-    /// ramps from the previous block's value; nothing is clamped.
+    /// Gain → interleave once → sample peaks → mute → conform to wire width → map
+    /// remote and monitor onto the output width → sum and scale → sample peaks.
+    /// Every control ramps from the previous block's value; nothing is clamped.
     fn render(&mut self, controls: &MixControls, io: &mut MixIo<'_, '_>) -> MixMeters {
         let (Some(input), Some(output)) = (io.device_in.first(), io.device_out.first_mut()) else {
             return MixMeters::default();
@@ -318,6 +334,7 @@ impl MixEngine for SimpleMixer {
 
         ensure_len(&mut self.gained, captured_len);
         ensure_len(&mut self.captured_interleaved, captured_len);
+        ensure_len(&mut self.input_mapped, captured_len);
         ensure_len(&mut self.remote_mapped, mapped_len);
         ensure_len(&mut self.monitor_mapped, mapped_len);
 
@@ -325,8 +342,16 @@ impl MixEngine for SimpleMixer {
         self.applied = Some(*controls);
 
         apply_gain(&input.planar[..captured_len], frames, from.input_gain, controls.input_gain, &mut self.gained);
-        // Across every channel: a single hot channel must still show on the meter.
-        let input_peak = sample_peak(&self.gained[..captured_len]);
+        interleave_planar(&self.gained, in_channels, frames, &mut self.captured_interleaved[..captured_len]);
+
+        let input_peaks = if controls.send_channels < in_channels {
+            let sent_channels = controls.send_channels.max(1);
+            let sent = &mut self.input_mapped[..frames * sent_channels];
+            map_to_output(&self.captured_interleaved[..captured_len], in_channels, sent, sent_channels);
+            channel_peaks(sent, frames)
+        } else {
+            channel_peaks(&self.gained[..captured_len], frames)
+        };
 
         // Mute after metering: meters keep the post-gain peak, then the send
         // path and local monitor of the capture go silent. Ramp across the
@@ -335,15 +360,13 @@ impl MixEngine for SimpleMixer {
         let mute_to = if controls.input_muted { 0.0 } else { 1.0 };
         if mute_from != 1.0 || mute_to != 1.0 {
             if mute_from == mute_to {
-                self.gained[..captured_len].fill(0.0);
+                self.captured_interleaved[..captured_len].fill(0.0);
             } else {
-                for (i, sample) in self.gained[..captured_len].iter_mut().enumerate() {
-                    *sample *= ramp_at(mute_from, mute_to, i % frames, frames);
+                for (i, sample) in self.captured_interleaved[..captured_len].iter_mut().enumerate() {
+                    *sample *= ramp_at(mute_from, mute_to, i / in_channels, frames);
                 }
             }
         }
-
-        interleave_planar(&self.gained, in_channels, frames, &mut self.captured_interleaved[..captured_len]);
 
         if let Some(net) = io.net_out.first_mut() {
             net.frames = 0;
@@ -452,7 +475,10 @@ impl MixEngine for SimpleMixer {
             output.planar[i] = sample * ramp_at(from.output_volume, controls.output_volume, frame, frames);
         }
 
-        MixMeters { input_peak }
+        // Measured on what the device gets, so it follows every volume.
+        let output_peaks = channel_peaks(&output.planar[..out_len], frames);
+
+        MixMeters { input_peaks, output_peaks }
     }
 }
 
@@ -466,7 +492,7 @@ mod tests {
     const RATE: u32 = 48_000;
 
     fn controls(monitor_volume: f32) -> MixControls {
-        MixControls { input_gain: 1.0, input_muted: false, monitor_volume, output_volume: 1.0 }
+        MixControls { input_gain: 1.0, input_muted: false, send_channels: usize::MAX, monitor_volume, output_volume: 1.0 }
     }
 
     /// Planar capture where channel `ch` holds the constant `levels[ch]`.
@@ -519,12 +545,12 @@ mod tests {
 
     /// Stereo capture against a stereo wire and stereo device, remote present:
     /// the wire gets interleaved L,R; the output is remote + monitor per plane;
-    /// the meter reports the loudest channel.
+    /// each meter reports every channel's own peak, and 0.0 past the last one.
     #[test]
     fn render_routes_capture_to_wire_monitor_and_meter() {
         const L: f32 = 0.25;
         const R: f32 = -0.5;
-        const REMOTE: f32 = 0.125;
+        const REMOTE: f32 = -0.125;
         const MONITOR: f32 = 0.5;
         let mut mixer = prepared(2);
 
@@ -547,7 +573,8 @@ mod tests {
             assert!((output[f] - (REMOTE + L * MONITOR)).abs() < EPS, "plane 0 frame {f}");
             assert!((output[FRAMES + f] - (REMOTE + R * MONITOR)).abs() < EPS, "plane 1 frame {f}");
         }
-        assert_eq!(meters.input_peak, 0.5, "meter is the loudest channel");
+        assert_eq!(meters.input_peaks[..3], [0.25, 0.5, 0.0], "each capture channel after gain");
+        assert_eq!(meters.output_peaks[..3], [0.0, 0.375, 0.0], "remote + monitor cancel on the left only");
     }
 
     /// The absent-network contract: empty `net_in` is silence (output is the
@@ -579,7 +606,7 @@ mod tests {
         let peer = vec![remote; FRAMES];
         let mut output = vec![-99.0; FRAMES];
         mixer.render(
-            &MixControls { input_gain: 1.0, input_muted: false, monitor_volume: 0.0, output_volume },
+            &MixControls { input_gain: 1.0, input_muted: false, send_channels: usize::MAX, monitor_volume: 0.0, output_volume },
             &mut MixIo {
                 device_in: &[DeviceIn { planar: &input, channels: 1 }],
                 device_out: &mut [DeviceOut { planar: &mut output, channels: 1 }],
@@ -657,7 +684,7 @@ mod tests {
                 let mut staging = vec![0.0; wire_frames_per_callback(CHUNK, device_rate, wire_rate)];
                 let mut net_out = [NetOut { interleaved: &mut staging, channels: 1, frames: 0 }];
                 mixer.render(
-                    &MixControls { input_gain: 1.0, input_muted: false, monitor_volume: 0.0, output_volume: 1.0 },
+                    &MixControls { input_gain: 1.0, input_muted: false, send_channels: usize::MAX, monitor_volume: 0.0, output_volume: 1.0 },
                     &mut MixIo {
                         device_in: &[DeviceIn { planar: &capture, channels: 1 }],
                         device_out: &mut [DeviceOut { planar: &mut output, channels: 1 }],
@@ -687,7 +714,7 @@ mod tests {
     #[test]
     fn resamplers_drop_history_across_skipped_callbacks() {
         let mut mixer = converting(96_000, 48_000);
-        let controls = MixControls { input_gain: 1.0, input_muted: false, monitor_volume: 0.0, output_volume: 1.0 };
+        let controls = MixControls { input_gain: 1.0, input_muted: false, send_channels: usize::MAX, monitor_volume: 0.0, output_volume: 1.0 };
         let loud = vec![0.9; CHUNK];
         let quiet = vec![0.0; CHUNK];
         let wire_loud = vec![0.9; mixer.net_in_frames_needed(CHUNK)];

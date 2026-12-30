@@ -226,8 +226,8 @@ sequenceDiagram
     Note over AW: worklet.js process() copies<br/>EVERY input channel plane<br/>into inputViews[ch]
     Note over AW: ② ProcessorHandle::render(in_channels, ...)<br/>→ AudioProcessor::process(...)<br/>→ SimpleMixer::render (mixer.rs)
     Note over AW: ③ apply_gain over the planar<br/>gained scratch<br/>(in_channels × frames),<br/>ramped, never clamped
-    Note over AW: ④ level meter: sample_peak<br/>(across every channel)
-    Note over AW: ⑤ interleave_planar →<br/>captured_interleaved (ONE<br/>conversion, feeds both ⑥ and<br/>the receive-side monitor mix)
+    Note over AW: ④ interleave_planar →<br/>captured_interleaved (ONE<br/>conversion, feeds ⑤, ⑥ and<br/>the receive-side monitor mix)
+    Note over AW: ⑤ level meters: channel_peaks<br/>(one peak per channel, after<br/>mapping to the wire width<br/>if that is narrower)
     Note over AW: ⑥ conform_interleaved_channels<br/>to the ring's wire_channels<br/>(if they differ), resample to<br/>the wire rate (if the device<br/>rate differs), then<br/>AudioProcessor<br/>RingBuffer::write()s the<br/>wire frames
     AW-->>NET: RingBuffer<br/>(shared WASM memory)
     Note over NET: ⑦ tick() (WebRTC) or<br/>send_loop (WebTransport)<br/>reads the RingBuffer, frames<br/>a PacketHeader with<br/>byte 14 = receive_channels,<br/>byte 15 = send_channels,<br/>and sends it
@@ -242,7 +242,7 @@ Key points:
   `AudioProcessor::process(input, in_channels, output, out_channels, now_ms)`
   (`processor.rs`), which hands the mixing to `SimpleMixer::render`
   (`mixer.rs`).
-- **Step ⑤ is the one and only planar→interleaved conversion per callback.**
+- **Step ④ is the one and only planar→interleaved conversion per callback.**
   `captured_interleaved` is shared by the send path and the local monitor mix
   on purpose. Converting twice would duplicate work and risk the two consumers
   drifting apart.
@@ -329,9 +329,9 @@ The policy itself:
    channels are dropped, extra destination channels are silent.
 
 There's also `interleave_planar` (planar → interleaved, used once per callback
-to build `captured_interleaved`) and `sample_peak` (the level meter: the
-largest sample magnitude across *every* capture channel, so a single hot
-channel among quiet ones still shows on the meter; see
+to build `captured_interleaved`) and `channel_peaks` (the level meters: the
+largest sample magnitude of each channel, for both the capture and the final
+output; see
 [audio-levels.md](audio-levels.md)).
 
 ---

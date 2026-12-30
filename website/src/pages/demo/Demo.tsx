@@ -7,7 +7,7 @@ import {
   type DemoEngine,
   type SessionState,
 } from "../../lib/webtrip";
-import LevelMeter from "./LevelMeter";
+import LevelMeters from "./LevelMeters";
 import { Fader, Trim } from "./Slider";
 import { levelsFor } from "./levels";
 import StatsPanel from "./StatsPanel";
@@ -60,6 +60,9 @@ function effectiveCaptureMode(channels: InputChannels, choice: CaptureMode | nul
 // The demo always asks the peer for stereo; the library maps whatever the
 // peer actually sends onto the output device.
 const RECEIVE_CHANNELS = 2;
+
+// Playback is stereo unless the output device has only one channel.
+const outputChannelsFor = (deviceChannels: number) => (deviceChannels >= 2 ? 2 : 1);
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -345,7 +348,6 @@ export default function Demo() {
       return;
     }
     const port = parseInt(serverPort, 10) || 4464;
-    const outputChannels = outputDeviceChannels >= 2 ? 2 : 1;
     const mode = CAPTURE_MODES[effectiveCaptureMode(inputDeviceChannels, captureMode)];
     if (connectingRef.current) return;
 
@@ -358,7 +360,7 @@ export default function Demo() {
       // Applying it at connect time also means a remount never has to re-sync
       // the singleton session.
       engine.session.setReceiveChannels(RECEIVE_CHANNELS);
-      engine.session.setOutputChannels(outputChannels);
+      engine.session.setOutputChannels(outputChannelsFor(outputDeviceChannels));
       engine.session.setInputChannels(mode.inputChannels);
       engine.session.setSendChannels(mode.sendChannels);
       // Store the sink before connecting so start_capture routes playback to
@@ -690,7 +692,12 @@ export default function Demo() {
           />
         </div>
 
-        <LevelMeter engine={engine} active={connected} />
+        <LevelMeters
+          engine={engine}
+          active={connected}
+          idleInputChannels={CAPTURE_MODES[shownCaptureMode].sendChannels}
+          idleOutputChannels={outputChannelsFor(outputDeviceChannels ?? 2)}
+        />
 
         <button
           className="action-btn secondary reset-btn"

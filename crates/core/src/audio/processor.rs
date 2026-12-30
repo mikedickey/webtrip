@@ -2,7 +2,7 @@ use std::sync::atomic::Ordering;
 
 use crate::audio::mixer::{ensure_len, DeviceIn, DeviceOut, MixControls, MixEngine, MixError, MixIo, MixLayout, NetIn, NetOut, SimpleMixer};
 use crate::audio::level::db_to_amplitude;
-use crate::audio::params::{load_f32, store_f32, AudioParams};
+use crate::audio::params::{load_f32, store_f32, AudioParams, SharedMeter, StreamMeters};
 use crate::limits::{wire_frames_per_callback, MAX_DEVICE_CHANNELS, MAX_WIRE_CHANNELS, RENDER_QUANTUM_FRAMES, WIRE_SAMPLE_RATE};
 use crate::stream::regulator::Regulator;
 use crate::stream::ring_buffer::RingBuffer;
@@ -16,13 +16,17 @@ const METER_FALL_DB_PER_SEC: f32 = 20.0;
 /// Readings below this (−120 dBFS) are flushed to exact silence, so a falling
 /// meter never decays into subnormal floats.
 const METER_FLOOR: f32 = 1e-6;
+/// Readings stop here (+60 dBFS), far above any real signal. A peer's 32-bit
+/// float audio can carry infinite or absurdly large samples; unbounded, those
+/// would hold the meter up forever, since infinity never decays.
+const METER_CEILING: f32 = 1e3;
 
 // ==============================================================================
 // Meter ballistics — pure, in linear amplitude, timed in device frames so the
 // rates do not depend on the callback size.
 // ==============================================================================
 
-/// The input meter's state between callbacks: what [`AudioParams`] publishes.
+/// A level meter's state between callbacks: what [`AudioParams`] publishes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Meter {
     /// The bar: rises instantly, falls at [`METER_FALL_DB_PER_SEC`].
@@ -37,6 +41,7 @@ impl Meter {
     /// The state after a callback of `frames` frames at `device_rate` Hz whose
     /// sample peak was `block_peak`.
     pub(crate) fn update(self, block_peak: f32, frames: usize, device_rate: u32) -> Self {
+        let block_peak = block_peak.min(METER_CEILING);
         let fall = db_to_amplitude(-METER_FALL_DB_PER_SEC * frames as f32 / device_rate as f32);
         let flush = |v: f32| if v < METER_FLOOR { 0.0 } else { v };
         let level = flush(block_peak.max(self.level * fall));
@@ -180,7 +185,7 @@ impl AudioProcessor {
     /// Run one audio callback: apply input gain, meter the capture, optionally
     /// mute it, write the (possibly silent) capture to the send ring, pop peer
     /// audio from the regulator, mix peer and monitor into `output`, and
-    /// publish the input meters to [`AudioParams`].
+    /// publish the input and output meters to [`AudioParams`].
     ///
     /// Call from the audio thread only (it is the regulator's consumer and
     /// the ring's producer). Real-time safe while each call stays within
@@ -206,9 +211,14 @@ impl AudioProcessor {
         // Increment callback counter for stats tracking
         self.params.callback_count.fetch_add(1, Ordering::Relaxed);
 
+        // The width is fixed when the ring is attached, so the meter reads the
+        // same before, during and after streaming. With no ring nothing is
+        // sent, and the capture is metered at its own width.
+        let send_channels = self.local_to_network_buffer.as_ref().map_or(in_channels, |ring| ring.wire_channels());
         let controls = MixControls {
             input_gain: load_f32(&self.params.input_gain),
             input_muted: self.params.get_input_muted(),
+            send_channels,
             monitor_volume: load_f32(&self.params.monitor_volume),
             output_volume: load_f32(&self.params.output_volume),
         };
@@ -261,28 +271,43 @@ impl AudioProcessor {
             ring.write(&self.wire_staging[..wire_out_frames * wire_channels]);
         }
 
-        self.publish_input_meter(meters.input_peak, frames);
+        let metered = |channels: usize| channels.min(MAX_DEVICE_CHANNELS as usize);
+        self.publish_meters(&self.params.input_meters, &meters.input_peaks[..metered(in_channels.min(send_channels))], frames);
+        self.publish_meters(&self.params.output_meters, &meters.output_peaks[..metered(out_channels)], frames);
 
         true
     }
 
-    /// Advance the input meter by one callback and publish it. Only the audio
-    /// thread writes these, except [`AudioParams::reset_input_peak`], whose
-    /// reset flag is consumed here so a racing reset is not lost.
-    fn publish_input_meter(&self, block_peak: f32, frames: usize) {
-        let params = self.params;
-        let reset = params.input_peak_reset.swap(false, Ordering::Acquire);
+    /// Advance a stream's meters by one callback, given one peak per channel.
+    /// Channels the stream no longer has are cleared, so they neither count
+    /// toward the whole-stream readings nor reappear with an old reading.
+    fn publish_meters(&self, shared: &StreamMeters, peaks: &[f32], frames: usize) {
+        let (active, removed) = shared.channels.split_at(peaks.len());
+        let previous = shared.count.swap(peaks.len() as u32, Ordering::Relaxed) as usize;
+        for meter in &removed[..previous.saturating_sub(peaks.len())] {
+            meter.clear();
+        }
+        for (meter, &peak) in active.iter().zip(peaks) {
+            self.publish_meter(meter, peak, frames);
+        }
+    }
+
+    /// Advance `shared` by one callback and publish it. Only the audio thread
+    /// writes a meter, except for a reset, whose flag is consumed here so a
+    /// racing reset is not lost.
+    fn publish_meter(&self, shared: &SharedMeter, block_peak: f32, frames: usize) {
+        let reset = shared.peak_reset.swap(false, Ordering::Acquire);
         let meter = Meter {
-            level: load_f32(&params.input_level),
-            peak: if reset { 0.0 } else { load_f32(&params.input_peak) },
-            hold_frames: if reset { 0 } else { params.input_peak_hold_frames.load(Ordering::Relaxed) },
+            level: load_f32(&shared.level),
+            peak: if reset { 0.0 } else { load_f32(&shared.peak) },
+            hold_frames: if reset { 0 } else { shared.hold_frames.load(Ordering::Relaxed) },
         }
         .update(block_peak, frames, self.device_rate);
-        store_f32(&params.input_level, meter.level);
-        store_f32(&params.input_peak, meter.peak);
-        params.input_peak_hold_frames.store(meter.hold_frames, Ordering::Relaxed);
+        store_f32(&shared.level, meter.level);
+        store_f32(&shared.peak, meter.peak);
+        shared.hold_frames.store(meter.hold_frames, Ordering::Relaxed);
         if block_peak >= 1.0 {
-            params.input_clipped.store(true, Ordering::Relaxed);
+            shared.clipped.store(true, Ordering::Relaxed);
         }
     }
 
@@ -367,6 +392,18 @@ mod tests {
             assert!(meter.peak >= meter.level, "peak {} below bar {}", meter.peak, meter.level);
         }
         assert!(meter.level > 0.0 && meter.peak > 0.0);
+    }
+
+    /// Regression: an infinite sample, which a peer's 32-bit float packet can
+    /// carry, used to pin the bar and the peak at infinity for good.
+    #[test]
+    fn test_meter_recovers_from_an_infinite_sample() {
+        let start = Meter { level: 0.0, peak: 0.0, hold_frames: 0 };
+        let hit = start.update(f32::INFINITY, 128, WIRE_SAMPLE_RATE);
+        assert!(hit.level > 1.0, "it must still read as over full scale: {}", hit.level);
+        // The hold (1.5 s), then 180 dB from the ceiling to the floor (9 s).
+        let gone = silence_for(hit, 11.0, 128);
+        assert_eq!((gone.level, gone.peak), (0.0, 0.0), "silence must bring the meter back to zero");
     }
 
     // --- process() wiring, end to end --------------------------------------
@@ -631,6 +668,131 @@ mod tests {
         assert_eq!(params.get_input_peak(), 0.0);
     }
 
+    /// The output meter reads what the device plays: after both the monitor and
+    /// output volumes, so boosting either past full scale clips it while the
+    /// input meter stays clean. The two meters share no state: resetting one
+    /// leaves the other's peak and clip latch alone.
+    #[test]
+    fn test_process_meters_output_after_volumes_independently_of_input() {
+        const FRAMES: usize = 128;
+        let params: &'static AudioParams = Box::leak(Box::new(AudioParams::default()));
+        let mut processor = AudioProcessor::new(params);
+        let mut out = vec![0.0f32; FRAMES];
+        let mut run = |level: f32| {
+            processor.process(&vec![level; FRAMES], 1, &mut out, 1, 0.0);
+        };
+
+        run(0.5);
+        assert_eq!(params.get_output_level(), 0.0, "with the monitor off the capture is not heard");
+
+        params.set_monitor_volume(0.5).unwrap();
+        params.set_output_volume(0.5).unwrap();
+        run(0.5); // ramps up to, and ends on, the new volumes
+        params.reset_output_peak();
+        run(0.5);
+        assert_eq!(params.get_output_peak(), 0.125, "0.5 through both volumes at 0.5");
+        assert_eq!(params.get_input_peak(), 0.5, "the volumes do not move the input meter");
+
+        params.set_monitor_volume(1.0).unwrap();
+        params.set_output_volume(1.5).unwrap();
+        run(0.75);
+        run(0.75);
+        assert!(params.get_output_clipped(), "0.75 boosted by 1.5 passes full scale");
+        assert_eq!(params.get_output_level(), 1.125, "the reading is not clamped at full scale");
+        assert!(!params.get_input_clipped());
+
+        params.reset_input_peak();
+        assert!(params.get_output_clipped(), "an input reset must not clear the output's clip light");
+        assert_eq!(params.get_output_peak(), 1.125);
+
+        run(1.0);
+        params.reset_output_peak();
+        assert!(!params.get_output_clipped());
+        assert_eq!(params.get_output_peak(), 0.0);
+        assert!(params.get_input_clipped(), "an output reset must not clear the input's clip light");
+        assert_eq!(params.get_input_peak(), 1.0);
+    }
+
+    /// Every channel has its own meter, the whole-stream readings are the
+    /// loudest channel's, and a channel that goes away takes its reading and
+    /// clip latch with it: narrowing a stream must not leave a hidden channel
+    /// holding the clip light on, nor bring the old reading back on widening.
+    #[test]
+    fn test_process_meters_each_channel_and_forgets_removed_ones() {
+        const FRAMES: usize = 128;
+        let params: &'static AudioParams = Box::leak(Box::new(AudioParams::default()));
+        params.set_monitor_volume(1.0).unwrap();
+        let mut processor = AudioProcessor::new(params);
+        let mut run = |levels: &[f32]| {
+            let mut out = vec![0.0f32; FRAMES * levels.len()];
+            processor.process(&planar_capture(levels, FRAMES), levels.len(), &mut out, levels.len(), 0.0);
+        };
+        assert_eq!((params.get_input_meter_channels(), params.get_output_meter_channels()), (0, 0), "nothing metered yet");
+
+        run(&[0.25, 1.0]);
+        assert_eq!((params.get_input_meter_channels(), params.get_output_meter_channels()), (2, 2));
+        type Reading = fn(&AudioParams, u32) -> f32;
+        let readings: [(&str, Reading); 4] = [
+            ("input level", AudioParams::get_input_channel_level),
+            ("input peak", AudioParams::get_input_channel_peak),
+            ("output level", AudioParams::get_output_channel_level),
+            ("output peak", AudioParams::get_output_channel_peak),
+        ];
+        for (name, get) in readings {
+            let read = [0, 1, 2, u32::MAX].map(|ch| get(params, ch));
+            assert_eq!(read, [0.25, 1.0, 0.0, 0.0], "{name}: channels past the stream read silence");
+        }
+        let clipped = |ch| (params.get_input_channel_clipped(ch), params.get_output_channel_clipped(ch));
+        assert_eq!([0, 1, u32::MAX].map(clipped), [(false, false), (true, true), (false, false)]);
+        assert_eq!((params.get_input_level(), params.get_output_peak()), (1.0, 1.0), "the loudest channel");
+        assert!(params.get_input_clipped() && params.get_output_clipped(), "any channel");
+
+        run(&[0.25]);
+        assert_eq!((params.get_input_meter_channels(), params.get_output_meter_channels()), (1, 1));
+        assert_eq!((params.get_input_level(), params.get_output_peak()), (0.25, 0.25));
+        assert!(!params.get_input_clipped() && !params.get_output_clipped());
+
+        run(&[0.25, 0.5]);
+        assert_eq!((params.get_input_channel_peak(1), params.get_output_channel_peak(1)), (0.5, 0.5));
+        assert_eq!(clipped(1), (false, false), "a returning channel starts clean");
+
+        run(&[1.0, 1.0]);
+        params.reset_input_peak();
+        assert_eq!([0, 1].map(clipped), [(false, true), (false, true)], "a reset clears every channel of its own meter");
+    }
+
+    /// The input meter reads the capture as it is sent: a stereo capture mixed
+    /// to a mono send is one bar, at the level of the average, whether or not
+    /// packets are flowing yet and while muted. A send at least as wide as the
+    /// capture keeps one bar per captured channel, never a duplicated one.
+    #[test]
+    fn test_process_meters_input_at_the_send_width() {
+        const FRAMES: usize = 128;
+        for (capture, wire_channels, expected) in [
+            (&[0.25, 0.75][..], 1, &[0.5][..]),
+            (&[0.5, -0.5], 1, &[0.0]),
+            (&[0.25, 0.75], 2, &[0.25, 0.75]),
+            (&[0.25], 2, &[0.25]),
+        ] {
+            for (streaming, muted) in [(false, false), (true, false), (true, true)] {
+                let params: &'static AudioParams = Box::leak(Box::new(AudioParams::default()));
+                params.set_input_muted(muted);
+                let mut ring = RingBuffer::new();
+                ring.set_wire_format(wire_channels);
+                let mut processor = networked_processor(params, &mut ring);
+                ring.set_streaming(streaming);
+                let mut out = vec![0.0f32; FRAMES];
+                processor.process(&planar_capture(capture, FRAMES), capture.len(), &mut out, 1, 0.0);
+
+                let case = format!("{capture:?} sent as {wire_channels} ch, streaming {streaming}, muted {muted}");
+                assert_eq!(params.get_input_meter_channels() as usize, expected.len(), "{case}");
+                for (ch, &peak) in expected.iter().enumerate() {
+                    assert_eq!(params.get_input_channel_peak(ch as u32), peak, "{case}, bar {ch}");
+                }
+            }
+        }
+    }
+
     /// Regression: a reset that lands between the audio thread's read and
     /// write of the meter used to be overwritten by the old peak. Simulate the
     /// lost zeroing (flag raised, stale peak still stored): the next callback
@@ -646,7 +808,7 @@ mod tests {
         assert_eq!(params.get_input_peak(), 0.8);
 
         params.reset_input_peak();
-        store_f32(&params.input_peak, 0.8); // the audio thread's stale write-back
+        store_f32(&params.input_meters.channels[0].peak, 0.8); // the audio thread's stale write-back
         processor.process(&vec![0.0; FRAMES], 1, &mut out, 1, 0.0);
         let level = params.get_input_level();
         assert!(level < 0.8, "the bar has started to fall: {level}");
