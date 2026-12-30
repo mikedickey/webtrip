@@ -2,6 +2,8 @@
 //! knowledge of parameters, rings or regulators. The mixer composes these;
 //! nothing here may reach `params.rs` or any wasm-bound type.
 
+use crate::limits::MAX_DEVICE_CHANNELS;
+
 /// The gain at `frame` of a linear ramp from `from` to `to` across `frames`
 /// frames. The ramp steps once per frame and reaches exactly `to` on the last
 /// frame, so the next block can hold `to` with no discontinuity.
@@ -51,6 +53,17 @@ pub(crate) fn apply_gain(input: &[f32], frames: usize, from: f32, to: f32, outpu
 /// Returns `0.0` for an empty slice.
 pub(crate) fn sample_peak(samples: &[f32]) -> f32 {
     samples.iter().fold(0.0f32, |peak, &s| peak.max(s.abs()))
+}
+
+/// The [`sample_peak`] of each `frames`-long channel of `planar`. Channels past
+/// the end of `planar` read 0.0; ones past [`MAX_DEVICE_CHANNELS`] are not
+/// measured.
+pub(crate) fn channel_peaks(planar: &[f32], frames: usize) -> [f32; MAX_DEVICE_CHANNELS as usize] {
+    let mut peaks = [0.0; MAX_DEVICE_CHANNELS as usize];
+    for (peak, channel) in peaks.iter_mut().zip(planar.chunks(frames.max(1))) {
+        *peak = sample_peak(channel);
+    }
+    peaks
 }
 
 /// Downmix `channels`-wide interleaved audio to mono by averaging each

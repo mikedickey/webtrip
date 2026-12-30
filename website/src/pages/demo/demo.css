@@ -471,134 +471,70 @@
   transition: color 0.2s ease;
 }
 
-/* Meter Wrapper */
-.meter-wrapper {
+/* The dBFS scale, shared by every bar above and below it. */
+.meter-scale {
   position: relative;
-}
-
-/* Scale markers */
-.scale-markers {
-  position: relative;
-  height: 14px;
-  margin-bottom: 3px;
-}
-
-.scale-marker {
-  position: absolute;
-  transform: translateX(-50%);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-}
-
-.scale-marker::before {
-  content: '';
-  width: 1px;
-  height: 5px;
-  background: var(--border-color);
-}
-
-.marker-label {
+  height: 10px;
+  margin: 4px 0 8px;
   font-family: 'JetBrains Mono', monospace;
   font-size: 8px;
+  line-height: 10px;
   color: var(--text-muted);
-  margin-top: 1px;
+}
+
+.meter-mark {
+  position: absolute;
+  transform: translateX(-50%);
 }
 
 /* 0 dBFS: full scale, where the wire and the device clip. */
-.scale-marker.unity::before {
-  height: 7px;
-  background: var(--text-secondary);
-}
-
-.scale-marker.unity .marker-label {
+.meter-mark.unity {
   color: var(--text-secondary);
 }
 
-.meter-container,
+.meter-bars,
 .peak-db-display {
   cursor: pointer;
 }
 
-/* Meter container */
-.meter-container {
-  width: 100%;
-  height: 32px;
+/* One bar per channel, a hairline apart. */
+.meter-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.meter-bar {
+  height: 10px;
   background: var(--bg-secondary);
-  border: 1px solid var(--border-color);
-  border-radius: 7px;
+  border-radius: 3px;
   overflow: hidden;
   position: relative;
 }
 
 /* Faint zone strip: shows the target band before any signal arrives. */
-.meter-container::before {
+.meter-bar::before {
   content: '';
   position: absolute;
   inset: 0;
   background: var(--zones);
   opacity: 0.16;
-  z-index: 0;
 }
 
-/* Segmented background */
-.meter-segments {
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  display: flex;
-  gap: 2px;
-  padding: 4px;
-  z-index: 1;
-}
-
-.meter-segment {
-  flex: 1;
-  background: rgba(255, 255, 255, 0.03);
-  border-radius: 2px;
-}
-
-/* Meter fill with gradient */
+/* Colored by zone, revealed up to the level. */
 .meter-fill {
   position: absolute;
-  top: 0;
-  left: 0;
-  height: 100%;
-  width: 100%;
+  inset: 0;
   background: var(--zones);
   clip-path: inset(0 100% 0 0);
-  border-radius: 7px;
   transition: clip-path 0.05s ease-out;
-  z-index: 2;
-}
-
-/* Meter fill glow effect */
-.meter-fill::before {
-  content: '';
-  position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  background: linear-gradient(
-    180deg,
-    rgba(255, 255, 255, 0.25) 0%,
-    transparent 50%,
-    rgba(0, 0, 0, 0.2) 100%
-  );
-  border-radius: 7px;
 }
 
 /* Segmented overlay on fill */
 .meter-fill::after {
   content: '';
   position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
-  bottom: 0;
+  inset: 0;
   background: repeating-linear-gradient(
     90deg,
     transparent 0px,
@@ -611,16 +547,12 @@
 /* Peak indicator */
 .peak-indicator {
   position: absolute;
-  top: 2px;
-  bottom: 2px;
+  top: 0;
+  bottom: 0;
   left: 0%;
-  width: 3px;
+  width: 2px;
   background: #fff;
-  border-radius: 2px;
-  box-shadow:
-    0 0 8px rgba(255, 255, 255, 0.8),
-    0 0 16px rgba(255, 255, 255, 0.4);
-  z-index: 3;
+  box-shadow: 0 0 6px rgba(255, 255, 255, 0.8);
   opacity: 0;
   transform: translateX(-50%);
   transition: left 0.05s ease-out, opacity 0.2s ease;
@@ -637,17 +569,12 @@
   right: 0;
   width: 8px;
   height: 100%;
-  background: transparent;
-  z-index: 4;
-  border-radius: 0 7px 7px 0;
   transition: background 0.1s ease;
 }
 
 .clip-indicator.clipping {
   background: #ff2d55;
-  box-shadow:
-    0 0 20px rgba(255, 45, 85, 0.8),
-    inset 0 0 10px rgba(255, 255, 255, 0.3);
+  box-shadow: inset 0 0 6px rgba(255, 255, 255, 0.3);
   animation: clip-pulse 0.15s ease-in-out infinite alternate;
 }
 

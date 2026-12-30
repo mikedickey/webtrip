@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use wasm_bindgen::prelude::*;
 
 use crate::audio::level::{fader_max, input_gain_max};
+use crate::limits::MAX_DEVICE_CHANNELS;
 
 /// Load an `f32` stored as its bits in an `AtomicU32`.
 #[inline]
@@ -49,8 +50,8 @@ fn set_amplitude(atomic: &AtomicU32, value: f32, max: f32) -> Result<(), Invalid
     Ok(())
 }
 
-/// One level meter shared between the audio thread, which advances it each
-/// callback, and any thread that reads or resets it.
+/// One channel's level meter, shared between the audio thread, which advances
+/// it each callback, and any thread that reads or resets it.
 ///
 /// Zero-initialized: a [`Default`] meter reads silence, with no clip.
 #[derive(Default)]
@@ -85,6 +86,51 @@ impl SharedMeter {
         self.hold_frames.store(0, Ordering::Relaxed);
         self.clipped.store(false, Ordering::Relaxed);
     }
+
+    /// Return to silence, bar included. For the audio thread, when the channel
+    /// goes away.
+    pub(crate) fn clear(&self) {
+        self.reset();
+        store_f32(&self.level, 0.0);
+    }
+
+    fn level(&self) -> f32 {
+        load_f32(&self.level)
+    }
+
+    fn peak(&self) -> f32 {
+        load_f32(&self.peak)
+    }
+
+    fn clipped(&self) -> bool {
+        self.clipped.load(Ordering::Relaxed)
+    }
+}
+
+/// The meters of one device stream, one per channel.
+///
+/// The audio thread keeps every meter at `count` and past it cleared, so
+/// readings over the whole array are readings over the stream.
+#[derive(Default)]
+pub(crate) struct StreamMeters {
+    /// The stream's channel count in the latest callback; 0 before the first.
+    pub(crate) count: AtomicU32,
+    pub(crate) channels: [SharedMeter; MAX_DEVICE_CHANNELS as usize],
+}
+
+impl StreamMeters {
+    fn channel(&self, channel: u32) -> Option<&SharedMeter> {
+        self.channels.get(channel as usize)
+    }
+
+    /// The highest `reading` of any channel.
+    fn loudest(&self, reading: fn(&SharedMeter) -> f32) -> f32 {
+        self.channels.iter().map(reading).fold(0.0, f32::max)
+    }
+
+    fn reset(&self) {
+        self.channels.iter().for_each(SharedMeter::reset);
+    }
 }
 
 /// Controls and meters shared between the control thread and the audio thread.
@@ -116,10 +162,11 @@ pub struct AudioParams {
     pub(crate) output_volume: AtomicU32,
     /// Monitor (hear yourself) level, linear; 0.0 is off.
     pub(crate) monitor_volume: AtomicU32,
-    /// Meter of the capture, after input gain and before input mute.
-    pub(crate) input_meter: SharedMeter,
-    /// Meter of the mix sent to the output device, after every volume.
-    pub(crate) output_meter: SharedMeter,
+    /// Meters of the capture, after input gain and any mixdown to fewer send
+    /// channels, before input mute.
+    pub(crate) input_meters: StreamMeters,
+    /// Meters of the mix sent to the output device, after every volume.
+    pub(crate) output_meters: StreamMeters,
     /// Total number of audio callbacks (process() calls)
     pub(crate) callback_count: AtomicU64,
 }
@@ -131,8 +178,8 @@ impl Default for AudioParams {
             input_muted: AtomicBool::new(false),
             output_volume: AtomicU32::new(1.0f32.to_bits()),
             monitor_volume: AtomicU32::new(0.0f32.to_bits()),
-            input_meter: SharedMeter::default(),
-            output_meter: SharedMeter::default(),
+            input_meters: StreamMeters::default(),
+            output_meters: StreamMeters::default(),
             callback_count: AtomicU64::new(0),
         }
     }
@@ -263,54 +310,113 @@ audio_param_methods! {
         load_f32(&self.monitor_volume)
     }
 
-    /// The input meter's bar level: the sample peak after input gain, rising
-    /// instantly and falling back at a fixed rate. Linear; may exceed 1.0.
+    /// How many channels the input meter covers in the latest audio callback,
+    /// or 0 before the first: the capture's channel count, or the send channel
+    /// count when that is lower, so a stereo capture sent as mono is one channel
+    /// at the level of the mix. It can change when the audio device or the
+    /// connection does.
+    getInputMeterChannels => fn get_input_meter_channels(self) -> u32 {
+        self.input_meters.count.load(Ordering::Relaxed)
+    }
+
+    /// The bar level of one input channel, counted from 0: the sample peak
+    /// after input gain and any mixdown to fewer send channels, rising
+    /// instantly and falling back at a fixed rate. Linear; may exceed 1.0. A
+    /// channel past the meter's last reads 0.0.
+    getInputChannelLevel => fn get_input_channel_level(self, channel: u32) -> f32 {
+        self.input_meters.channel(channel).map_or(0.0, SharedMeter::level)
+    }
+
+    /// The peak hold of one input channel, counted from 0: the highest recent
+    /// level, held about 1.5 s before it falls. Linear; may exceed 1.0. A
+    /// channel past the meter's last reads 0.0.
+    getInputChannelPeak => fn get_input_channel_peak(self, channel: u32) -> f32 {
+        self.input_meters.channel(channel).map_or(0.0, SharedMeter::peak)
+    }
+
+    /// Whether a sample of one input channel, counted from 0, has reached full
+    /// scale (1.0) since the last [`reset_input_peak`](Self::reset_input_peak).
+    /// False for a channel past the meter's last.
+    getInputChannelClipped => fn get_input_channel_clipped(self, channel: u32) -> bool {
+        self.input_meters.channel(channel).is_some_and(SharedMeter::clipped)
+    }
+
+    /// The loudest channel's
+    /// [`get_input_channel_level`](Self::get_input_channel_level).
     getInputLevel => fn get_input_level(self) -> f32 {
-        load_f32(&self.input_meter.level)
+        self.input_meters.loudest(SharedMeter::level)
     }
 
-    /// The input meter's peak hold: the highest recent level, held about
-    /// 1.5 s before it falls. Linear; may exceed 1.0.
+    /// The highest channel's
+    /// [`get_input_channel_peak`](Self::get_input_channel_peak).
     getInputPeak => fn get_input_peak(self) -> f32 {
-        load_f32(&self.input_meter.peak)
+        self.input_meters.loudest(SharedMeter::peak)
     }
 
-    /// Whether an input sample has reached full scale (1.0) since the last
-    /// [`reset_input_peak`](Self::reset_input_peak).
+    /// Whether any channel's
+    /// [`get_input_channel_clipped`](Self::get_input_channel_clipped) is set.
     getInputClipped => fn get_input_clipped(self) -> bool {
-        self.input_meter.clipped.load(Ordering::Relaxed)
+        self.input_meters.channels.iter().any(SharedMeter::clipped)
     }
 
-    /// Clear the input meter's peak hold and clip indicator. Takes effect at
-    /// once, even while audio is stopped.
+    /// Clear the peak hold and clip indicator of every input channel. Takes
+    /// effect at once, even while audio is stopped.
     resetInputPeak => fn reset_input_peak(self) {
-        self.input_meter.reset();
+        self.input_meters.reset();
     }
 
-    /// The output meter's bar level: the sample peak of the mix sent to the
-    /// output device (peer stream plus monitor, after the output and monitor
-    /// volumes), rising instantly and falling back at a fixed rate. Linear; may
-    /// exceed 1.0.
+    /// How many channels the output meter covers: the output's channel count in
+    /// the latest audio callback, or 0 before the first. It can change when the
+    /// audio device does.
+    getOutputMeterChannels => fn get_output_meter_channels(self) -> u32 {
+        self.output_meters.count.load(Ordering::Relaxed)
+    }
+
+    /// The bar level of one output channel, counted from 0: the sample peak of
+    /// the mix sent to the output device (peer stream plus monitor, after the
+    /// output and monitor volumes), rising instantly and falling back at a
+    /// fixed rate. Linear; may exceed 1.0. A channel the output doesn't have
+    /// reads 0.0.
+    getOutputChannelLevel => fn get_output_channel_level(self, channel: u32) -> f32 {
+        self.output_meters.channel(channel).map_or(0.0, SharedMeter::level)
+    }
+
+    /// The peak hold of one output channel, counted from 0: the highest recent
+    /// level, held about 1.5 s before it falls. Linear; may exceed 1.0. A
+    /// channel the output doesn't have reads 0.0.
+    getOutputChannelPeak => fn get_output_channel_peak(self, channel: u32) -> f32 {
+        self.output_meters.channel(channel).map_or(0.0, SharedMeter::peak)
+    }
+
+    /// Whether a sample of one output channel, counted from 0, has reached full
+    /// scale (1.0) since the last [`reset_output_peak`](Self::reset_output_peak).
+    /// False for a channel the output doesn't have.
+    getOutputChannelClipped => fn get_output_channel_clipped(self, channel: u32) -> bool {
+        self.output_meters.channel(channel).is_some_and(SharedMeter::clipped)
+    }
+
+    /// The loudest channel's
+    /// [`get_output_channel_level`](Self::get_output_channel_level).
     getOutputLevel => fn get_output_level(self) -> f32 {
-        load_f32(&self.output_meter.level)
+        self.output_meters.loudest(SharedMeter::level)
     }
 
-    /// The output meter's peak hold: the highest recent level, held about
-    /// 1.5 s before it falls. Linear; may exceed 1.0.
+    /// The highest channel's
+    /// [`get_output_channel_peak`](Self::get_output_channel_peak).
     getOutputPeak => fn get_output_peak(self) -> f32 {
-        load_f32(&self.output_meter.peak)
+        self.output_meters.loudest(SharedMeter::peak)
     }
 
-    /// Whether an output sample has reached full scale (1.0) since the last
-    /// [`reset_output_peak`](Self::reset_output_peak).
+    /// Whether any channel's
+    /// [`get_output_channel_clipped`](Self::get_output_channel_clipped) is set.
     getOutputClipped => fn get_output_clipped(self) -> bool {
-        self.output_meter.clipped.load(Ordering::Relaxed)
+        self.output_meters.channels.iter().any(SharedMeter::clipped)
     }
 
-    /// Clear the output meter's peak hold and clip indicator. Takes effect at
-    /// once, even while audio is stopped.
+    /// Clear the peak hold and clip indicator of every output channel. Takes
+    /// effect at once, even while audio is stopped.
     resetOutputPeak => fn reset_output_peak(self) {
-        self.output_meter.reset();
+        self.output_meters.reset();
     }
 
     /// Get the total number of audio callbacks processed so far
