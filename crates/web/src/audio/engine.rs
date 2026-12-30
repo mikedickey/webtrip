@@ -1431,6 +1431,42 @@ mod tests {
         close_engine(engine).await;
     }
 
+    /// Regression: a node whose input has no active source gets no planes from
+    /// the browser. The worklet must still render at the node's input width: a
+    /// stereo capture reported as mono clears the second channel's clip light.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen_test]
+    async fn worklet_keeps_its_input_width_without_a_source() {
+        use crate::test_support::wait_until;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+
+        let mut engine = create_engine().await;
+        // Chrome only lets a context run without a user gesture while the page
+        // is capturing; otherwise `resume` would never settle.
+        engine
+            .start_capture(None, None, false, false, false, 1, 1)
+            .await
+            .expect("start_capture should resolve");
+        let seen = Arc::new(AtomicUsize::new(0));
+        let seen_by_worklet = Arc::clone(&seen);
+        let process = Box::new(move |_: &[f32], in_channels: usize, output: &mut [f32], _: usize| {
+            output.fill(0.0);
+            seen_by_worklet.store(in_channels, Ordering::Release);
+            true
+        });
+        let node = create_worklet_node_with_flag(&engine.ctx, process, 2, 1, None).expect("node must build");
+        node.connect_with_audio_node(&engine.ctx.destination()).expect("node must connect");
+        engine.resume_ctx().await.expect("resuming the AudioContext should succeed");
+
+        assert!(wait_until(|| seen.load(Ordering::Acquire) != 0, 3000, 10).await, "the worklet never ran");
+        assert_eq!(seen.load(Ordering::Acquire), 2, "an empty input must keep the node's channel count");
+
+        let _ = engine.teardown_worklet_node(&node);
+        assert!(engine.stop_capture().await, "stop_capture must report quiescence");
+        close_engine(engine).await;
+    }
+
     /// `AudioConstraints::to_js` must emit an `exact` device-id constraint when a
     /// specific device is requested, alongside the three processing toggles, and
     /// always an `ideal: MAX_DEVICE_CHANNELS` channelCount constraint (so the device

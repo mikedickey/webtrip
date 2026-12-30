@@ -223,6 +223,8 @@ sample of ±1.0.**
     rate), not from a count of callbacks.
   - Readings below −120 dBFS are set to exactly 0.0 (−∞), so a falling meter
     never decays into subnormal floats.
+  - Readings stop at +60 dBFS, so an infinite sample from a peer can't hold a
+    meter up forever.
 - **The clip indicator** lights when any sample's magnitude reaches 1.0
   (0 dBFS). Each channel has its own. It latches until the user resets it by
   clicking the stream's bars or peak readout, which clears every channel of

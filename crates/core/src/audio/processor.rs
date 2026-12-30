@@ -16,6 +16,10 @@ const METER_FALL_DB_PER_SEC: f32 = 20.0;
 /// Readings below this (−120 dBFS) are flushed to exact silence, so a falling
 /// meter never decays into subnormal floats.
 const METER_FLOOR: f32 = 1e-6;
+/// Readings stop here (+60 dBFS), far above any real signal. A peer's 32-bit
+/// float audio can carry infinite or absurdly large samples; unbounded, those
+/// would hold the meter up forever, since infinity never decays.
+const METER_CEILING: f32 = 1e3;
 
 // ==============================================================================
 // Meter ballistics — pure, in linear amplitude, timed in device frames so the
@@ -37,6 +41,7 @@ impl Meter {
     /// The state after a callback of `frames` frames at `device_rate` Hz whose
     /// sample peak was `block_peak`.
     pub(crate) fn update(self, block_peak: f32, frames: usize, device_rate: u32) -> Self {
+        let block_peak = block_peak.min(METER_CEILING);
         let fall = db_to_amplitude(-METER_FALL_DB_PER_SEC * frames as f32 / device_rate as f32);
         let flush = |v: f32| if v < METER_FLOOR { 0.0 } else { v };
         let level = flush(block_peak.max(self.level * fall));
@@ -387,6 +392,18 @@ mod tests {
             assert!(meter.peak >= meter.level, "peak {} below bar {}", meter.peak, meter.level);
         }
         assert!(meter.level > 0.0 && meter.peak > 0.0);
+    }
+
+    /// Regression: an infinite sample, which a peer's 32-bit float packet can
+    /// carry, used to pin the bar and the peak at infinity for good.
+    #[test]
+    fn test_meter_recovers_from_an_infinite_sample() {
+        let start = Meter { level: 0.0, peak: 0.0, hold_frames: 0 };
+        let hit = start.update(f32::INFINITY, 128, WIRE_SAMPLE_RATE);
+        assert!(hit.level > 1.0, "it must still read as over full scale: {}", hit.level);
+        // The hold (1.5 s), then 180 dB from the ceiling to the floor (9 s).
+        let gone = silence_for(hit, 11.0, 128);
+        assert_eq!((gone.level, gone.peak), (0.0, 0.0), "silence must bring the meter back to zero");
     }
 
     // --- process() wiring, end to end --------------------------------------
