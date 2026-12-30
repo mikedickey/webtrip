@@ -49,12 +49,50 @@ fn set_amplitude(atomic: &AtomicU32, value: f32, max: f32) -> Result<(), Invalid
     Ok(())
 }
 
+/// One level meter shared between the audio thread, which advances it each
+/// callback, and any thread that reads or resets it.
+///
+/// Zero-initialized: a [`Default`] meter reads silence, with no clip.
+#[derive(Default)]
+pub(crate) struct SharedMeter {
+    /// The bar: sample peak with fall-back ballistics, linear `f32` bits.
+    pub(crate) level: AtomicU32,
+    /// The peak hold, linear `f32` bits.
+    pub(crate) peak: AtomicU32,
+    /// Device frames left before the peak hold starts to fall.
+    pub(crate) hold_frames: AtomicU32,
+    /// Set by [`reset`](Self::reset); the audio thread clears it and drops its
+    /// own copy of the peak hold. Without it, a reset landing between the audio
+    /// thread's read and write of the meter would be overwritten with the old
+    /// peak.
+    pub(crate) peak_reset: AtomicBool,
+    /// Latched when a sample reaches full scale; cleared only by
+    /// [`reset`](Self::reset).
+    pub(crate) clipped: AtomicBool,
+}
+
+impl SharedMeter {
+    /// Clear the peak hold and clip indicator.
+    ///
+    /// Zeroes the hold now (so it reads clear even while audio is stopped) and
+    /// raises a flag the audio thread honours on its next callback. If a
+    /// callback was mid-update and writes the old peak back after the zeroing,
+    /// the flag makes the next callback clear it, so a stale peak is shown for
+    /// at most one callback.
+    fn reset(&self) {
+        self.peak_reset.store(true, Ordering::Release);
+        store_f32(&self.peak, 0.0);
+        self.hold_frames.store(0, Ordering::Relaxed);
+        self.clipped.store(false, Ordering::Relaxed);
+    }
+}
+
 /// Controls and meters shared between the control thread and the audio thread.
 ///
 /// Every field is an atomic, so any thread may call any method at any time.
 /// The control side sets gain and volumes; the
 /// [`AudioProcessor`](crate::audio::processor::AudioProcessor) reads them each
-/// callback and writes the input meters and callback count back.
+/// callback and writes the input and output meters and callback count back.
 ///
 /// Every amplitude, control or meter, is an `f32` linear value (0.0 is silence,
 /// 1.0 is unity, i.e. 0 dB or 0 dBFS), stored as its bits in an `AtomicU32`.
@@ -78,20 +116,10 @@ pub struct AudioParams {
     pub(crate) output_volume: AtomicU32,
     /// Monitor (hear yourself) level, linear; 0.0 is off.
     pub(crate) monitor_volume: AtomicU32,
-    /// Input meter bar: sample peak after input gain with fall-back ballistics, linear.
-    pub(crate) input_level: AtomicU32,
-    /// Input meter peak hold, linear.
-    pub(crate) input_peak: AtomicU32,
-    /// Device frames left before the peak hold starts to fall.
-    pub(crate) input_peak_hold_frames: AtomicU32,
-    /// Set by [`reset_input_peak`](Self::reset_input_peak); the audio thread
-    /// clears it and drops its own copy of the peak hold. Without it, a reset
-    /// landing between the audio thread's read and write of the meter would be
-    /// overwritten with the old peak.
-    pub(crate) input_peak_reset: AtomicBool,
-    /// Latched when an input sample reaches full scale; cleared only by
-    /// [`reset_input_peak`](Self::reset_input_peak).
-    pub(crate) input_clipped: AtomicBool,
+    /// Meter of the capture, after input gain and before input mute.
+    pub(crate) input_meter: SharedMeter,
+    /// Meter of the mix sent to the output device, after every volume.
+    pub(crate) output_meter: SharedMeter,
     /// Total number of audio callbacks (process() calls)
     pub(crate) callback_count: AtomicU64,
 }
@@ -103,11 +131,8 @@ impl Default for AudioParams {
             input_muted: AtomicBool::new(false),
             output_volume: AtomicU32::new(1.0f32.to_bits()),
             monitor_volume: AtomicU32::new(0.0f32.to_bits()),
-            input_level: AtomicU32::new(0.0f32.to_bits()),
-            input_peak: AtomicU32::new(0.0f32.to_bits()),
-            input_peak_hold_frames: AtomicU32::new(0),
-            input_peak_reset: AtomicBool::new(false),
-            input_clipped: AtomicBool::new(false),
+            input_meter: SharedMeter::default(),
+            output_meter: SharedMeter::default(),
             callback_count: AtomicU64::new(0),
         }
     }
@@ -241,33 +266,51 @@ audio_param_methods! {
     /// The input meter's bar level: the sample peak after input gain, rising
     /// instantly and falling back at a fixed rate. Linear; may exceed 1.0.
     getInputLevel => fn get_input_level(self) -> f32 {
-        load_f32(&self.input_level)
+        load_f32(&self.input_meter.level)
     }
 
     /// The input meter's peak hold: the highest recent level, held about
     /// 1.5 s before it falls. Linear; may exceed 1.0.
     getInputPeak => fn get_input_peak(self) -> f32 {
-        load_f32(&self.input_peak)
+        load_f32(&self.input_meter.peak)
     }
 
     /// Whether an input sample has reached full scale (1.0) since the last
     /// [`reset_input_peak`](Self::reset_input_peak).
     getInputClipped => fn get_input_clipped(self) -> bool {
-        self.input_clipped.load(Ordering::Relaxed)
+        self.input_meter.clipped.load(Ordering::Relaxed)
     }
 
-    /// Clear the input meter's peak hold and clip indicator.
-    ///
-    /// Zeroes the hold now (so it reads clear even while audio is stopped) and
-    /// raises a flag the audio thread honours on its next callback. If a
-    /// callback was mid-update and writes the old peak back after the zeroing,
-    /// the flag makes the next callback clear it, so a stale peak is shown for
-    /// at most one callback.
+    /// Clear the input meter's peak hold and clip indicator. Takes effect at
+    /// once, even while audio is stopped.
     resetInputPeak => fn reset_input_peak(self) {
-        self.input_peak_reset.store(true, Ordering::Release);
-        store_f32(&self.input_peak, 0.0);
-        self.input_peak_hold_frames.store(0, Ordering::Relaxed);
-        self.input_clipped.store(false, Ordering::Relaxed);
+        self.input_meter.reset();
+    }
+
+    /// The output meter's bar level: the sample peak of the mix sent to the
+    /// output device (peer stream plus monitor, after the output and monitor
+    /// volumes), rising instantly and falling back at a fixed rate. Linear; may
+    /// exceed 1.0.
+    getOutputLevel => fn get_output_level(self) -> f32 {
+        load_f32(&self.output_meter.level)
+    }
+
+    /// The output meter's peak hold: the highest recent level, held about
+    /// 1.5 s before it falls. Linear; may exceed 1.0.
+    getOutputPeak => fn get_output_peak(self) -> f32 {
+        load_f32(&self.output_meter.peak)
+    }
+
+    /// Whether an output sample has reached full scale (1.0) since the last
+    /// [`reset_output_peak`](Self::reset_output_peak).
+    getOutputClipped => fn get_output_clipped(self) -> bool {
+        self.output_meter.clipped.load(Ordering::Relaxed)
+    }
+
+    /// Clear the output meter's peak hold and clip indicator. Takes effect at
+    /// once, even while audio is stopped.
+    resetOutputPeak => fn reset_output_peak(self) {
+        self.output_meter.reset();
     }
 
     /// Get the total number of audio callbacks processed so far

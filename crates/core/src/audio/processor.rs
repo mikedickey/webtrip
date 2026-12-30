@@ -2,7 +2,7 @@ use std::sync::atomic::Ordering;
 
 use crate::audio::mixer::{ensure_len, DeviceIn, DeviceOut, MixControls, MixEngine, MixError, MixIo, MixLayout, NetIn, NetOut, SimpleMixer};
 use crate::audio::level::db_to_amplitude;
-use crate::audio::params::{load_f32, store_f32, AudioParams};
+use crate::audio::params::{load_f32, store_f32, AudioParams, SharedMeter};
 use crate::limits::{wire_frames_per_callback, MAX_DEVICE_CHANNELS, MAX_WIRE_CHANNELS, RENDER_QUANTUM_FRAMES, WIRE_SAMPLE_RATE};
 use crate::stream::regulator::Regulator;
 use crate::stream::ring_buffer::RingBuffer;
@@ -22,7 +22,7 @@ const METER_FLOOR: f32 = 1e-6;
 // rates do not depend on the callback size.
 // ==============================================================================
 
-/// The input meter's state between callbacks: what [`AudioParams`] publishes.
+/// A level meter's state between callbacks: what [`AudioParams`] publishes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Meter {
     /// The bar: rises instantly, falls at [`METER_FALL_DB_PER_SEC`].
@@ -180,7 +180,7 @@ impl AudioProcessor {
     /// Run one audio callback: apply input gain, meter the capture, optionally
     /// mute it, write the (possibly silent) capture to the send ring, pop peer
     /// audio from the regulator, mix peer and monitor into `output`, and
-    /// publish the input meters to [`AudioParams`].
+    /// publish the input and output meters to [`AudioParams`].
     ///
     /// Call from the audio thread only (it is the regulator's consumer and
     /// the ring's producer). Real-time safe while each call stays within
@@ -261,28 +261,28 @@ impl AudioProcessor {
             ring.write(&self.wire_staging[..wire_out_frames * wire_channels]);
         }
 
-        self.publish_input_meter(meters.input_peak, frames);
+        self.publish_meter(&self.params.input_meter, meters.input_peak, frames);
+        self.publish_meter(&self.params.output_meter, meters.output_peak, frames);
 
         true
     }
 
-    /// Advance the input meter by one callback and publish it. Only the audio
-    /// thread writes these, except [`AudioParams::reset_input_peak`], whose
-    /// reset flag is consumed here so a racing reset is not lost.
-    fn publish_input_meter(&self, block_peak: f32, frames: usize) {
-        let params = self.params;
-        let reset = params.input_peak_reset.swap(false, Ordering::Acquire);
+    /// Advance `shared` by one callback and publish it. Only the audio thread
+    /// writes a meter, except for a reset, whose flag is consumed here so a
+    /// racing reset is not lost.
+    fn publish_meter(&self, shared: &SharedMeter, block_peak: f32, frames: usize) {
+        let reset = shared.peak_reset.swap(false, Ordering::Acquire);
         let meter = Meter {
-            level: load_f32(&params.input_level),
-            peak: if reset { 0.0 } else { load_f32(&params.input_peak) },
-            hold_frames: if reset { 0 } else { params.input_peak_hold_frames.load(Ordering::Relaxed) },
+            level: load_f32(&shared.level),
+            peak: if reset { 0.0 } else { load_f32(&shared.peak) },
+            hold_frames: if reset { 0 } else { shared.hold_frames.load(Ordering::Relaxed) },
         }
         .update(block_peak, frames, self.device_rate);
-        store_f32(&params.input_level, meter.level);
-        store_f32(&params.input_peak, meter.peak);
-        params.input_peak_hold_frames.store(meter.hold_frames, Ordering::Relaxed);
+        store_f32(&shared.level, meter.level);
+        store_f32(&shared.peak, meter.peak);
+        shared.hold_frames.store(meter.hold_frames, Ordering::Relaxed);
         if block_peak >= 1.0 {
-            params.input_clipped.store(true, Ordering::Relaxed);
+            shared.clipped.store(true, Ordering::Relaxed);
         }
     }
 
@@ -631,6 +631,51 @@ mod tests {
         assert_eq!(params.get_input_peak(), 0.0);
     }
 
+    /// The output meter reads what the device plays: after both the monitor and
+    /// output volumes, so boosting either past full scale clips it while the
+    /// input meter stays clean. The two meters share no state: resetting one
+    /// leaves the other's peak and clip latch alone.
+    #[test]
+    fn test_process_meters_output_after_volumes_independently_of_input() {
+        const FRAMES: usize = 128;
+        let params: &'static AudioParams = Box::leak(Box::new(AudioParams::default()));
+        let mut processor = AudioProcessor::new(params);
+        let mut out = vec![0.0f32; FRAMES];
+        let mut run = |level: f32| {
+            processor.process(&vec![level; FRAMES], 1, &mut out, 1, 0.0);
+        };
+
+        run(0.5);
+        assert_eq!(params.get_output_level(), 0.0, "with the monitor off the capture is not heard");
+
+        params.set_monitor_volume(0.5).unwrap();
+        params.set_output_volume(0.5).unwrap();
+        run(0.5); // ramps up to, and ends on, the new volumes
+        params.reset_output_peak();
+        run(0.5);
+        assert_eq!(params.get_output_peak(), 0.125, "0.5 through both volumes at 0.5");
+        assert_eq!(params.get_input_peak(), 0.5, "the volumes do not move the input meter");
+
+        params.set_monitor_volume(1.0).unwrap();
+        params.set_output_volume(1.5).unwrap();
+        run(0.75);
+        run(0.75);
+        assert!(params.get_output_clipped(), "0.75 boosted by 1.5 passes full scale");
+        assert_eq!(params.get_output_level(), 1.125, "the reading is not clamped at full scale");
+        assert!(!params.get_input_clipped());
+
+        params.reset_input_peak();
+        assert!(params.get_output_clipped(), "an input reset must not clear the output's clip light");
+        assert_eq!(params.get_output_peak(), 1.125);
+
+        run(1.0);
+        params.reset_output_peak();
+        assert!(!params.get_output_clipped());
+        assert_eq!(params.get_output_peak(), 0.0);
+        assert!(params.get_input_clipped(), "an output reset must not clear the input's clip light");
+        assert_eq!(params.get_input_peak(), 1.0);
+    }
+
     /// Regression: a reset that lands between the audio thread's read and
     /// write of the meter used to be overwritten by the old peak. Simulate the
     /// lost zeroing (flag raised, stale peak still stored): the next callback
@@ -646,7 +691,7 @@ mod tests {
         assert_eq!(params.get_input_peak(), 0.8);
 
         params.reset_input_peak();
-        store_f32(&params.input_peak, 0.8); // the audio thread's stale write-back
+        store_f32(&params.input_meter.peak, 0.8); // the audio thread's stale write-back
         processor.process(&vec![0.0; FRAMES], 1, &mut out, 1, 0.0);
         let level = params.get_input_level();
         assert!(level < 0.8, "the bar has started to fall: {level}");

@@ -121,6 +121,9 @@ pub struct MixMeters {
     /// The capture's sample peak after input gain, across every channel
     /// (linear; may exceed 1.0).
     pub input_peak: f32,
+    /// The sample peak of what was written to the output device, after every
+    /// volume, across every channel (linear; may exceed 1.0).
+    pub output_peak: f32,
 }
 
 /// A captured device stream, planar: `planar[ch * frames + frame]`.
@@ -304,8 +307,8 @@ impl MixEngine for SimpleMixer {
     }
 
     /// Gain → sample peak → interleave once → conform to wire width → map
-    /// remote and monitor onto the output width → sum and scale. Every control
-    /// ramps from the previous block's value; nothing is clamped.
+    /// remote and monitor onto the output width → sum and scale → sample peak.
+    /// Every control ramps from the previous block's value; nothing is clamped.
     fn render(&mut self, controls: &MixControls, io: &mut MixIo<'_, '_>) -> MixMeters {
         let (Some(input), Some(output)) = (io.device_in.first(), io.device_out.first_mut()) else {
             return MixMeters::default();
@@ -452,7 +455,10 @@ impl MixEngine for SimpleMixer {
             output.planar[i] = sample * ramp_at(from.output_volume, controls.output_volume, frame, frames);
         }
 
-        MixMeters { input_peak }
+        // Measured on what the device gets, so it follows every volume.
+        let output_peak = sample_peak(&output.planar[..out_len]);
+
+        MixMeters { input_peak, output_peak }
     }
 }
 
@@ -519,12 +525,12 @@ mod tests {
 
     /// Stereo capture against a stereo wire and stereo device, remote present:
     /// the wire gets interleaved L,R; the output is remote + monitor per plane;
-    /// the meter reports the loudest channel.
+    /// each meter reports its loudest channel.
     #[test]
     fn render_routes_capture_to_wire_monitor_and_meter() {
         const L: f32 = 0.25;
         const R: f32 = -0.5;
-        const REMOTE: f32 = 0.125;
+        const REMOTE: f32 = -0.125;
         const MONITOR: f32 = 0.5;
         let mut mixer = prepared(2);
 
@@ -547,7 +553,8 @@ mod tests {
             assert!((output[f] - (REMOTE + L * MONITOR)).abs() < EPS, "plane 0 frame {f}");
             assert!((output[FRAMES + f] - (REMOTE + R * MONITOR)).abs() < EPS, "plane 1 frame {f}");
         }
-        assert_eq!(meters.input_peak, 0.5, "meter is the loudest channel");
+        assert_eq!(meters.input_peak, 0.5, "input meter is the loudest channel");
+        assert_eq!(meters.output_peak, 0.375, "output meter is the loudest channel of remote + monitor");
     }
 
     /// The absent-network contract: empty `net_in` is silence (output is the

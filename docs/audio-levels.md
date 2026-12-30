@@ -191,6 +191,13 @@ sample of ±1.0.**
   sample value seen, across all channels and samples, since its last update.
   This matches the default input meters in DAWs. A meter that measures
   anything else (RMS, LUFS) must say so in its label, e.g. "RMS".
+- **There are two, on `AudioParams`.** Each has a level, a peak hold, a clip
+  latch and a reset, and they share no state:
+  - *Input* (`getInputLevel`, `getInputPeak`, `getInputClipped`,
+    `resetInputPeak`) reads the capture after input gain and before mute.
+  - *Output* (`getOutputLevel`, `getOutputPeak`, `getOutputClipped`,
+    `resetOutputPeak`) reads the final mix sent to the output device: peer
+    stream plus monitor, after the output and monitor volumes.
 - **They report linear amplitude.** The engine publishes meter readings as
   `f32` linear amplitudes, like every other amplitude in an API. The UI
   converts them to dBFS for display.
