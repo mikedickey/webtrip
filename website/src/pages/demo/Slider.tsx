@@ -11,8 +11,10 @@ interface SliderProps {
   unity: number;
   /** Labels under the slider. */
   marks: readonly LevelMark[];
-  /** Formatted value shown next to the label (e.g. "+3.0 dB", "−∞"). */
-  display: string;
+  /** Formatted value (e.g. "+3.0 dB", "−∞"), which screen readers announce. */
+  level: string;
+  /** Shown next to the label in place of the level, e.g. "Muted". */
+  display?: string;
   onChange: (value: number) => void;
   /** Double-click resets the control to its default. */
   onReset: () => void;
@@ -20,7 +22,7 @@ interface SliderProps {
   children?: ReactNode;
 }
 
-function Slider({ label, min, max, step, value, unity, marks, display, onChange, onReset, children }: SliderProps) {
+function Slider({ label, min, max, step, value, unity, marks, level, display = level, onChange, onReset, children }: SliderProps) {
   const id = useId();
   // Where a value sits along the travel (0..1); demo.css turns it into a position.
   const at = (v: number) => ({ "--fraction": (v - min) / (max - min) }) as CSSProperties;
@@ -49,7 +51,7 @@ function Slider({ label, min, max, step, value, unity, marks, display, onChange,
           max={max}
           step={step}
           value={value}
-          aria-valuetext={display}
+          aria-valuetext={level}
           onChange={(e) => onChange(parseFloat(e.target.value))}
           onDoubleClick={onReset}
         />
@@ -80,7 +82,7 @@ export function Fader({ label, levels, value, defaultValue, onChange }: LevelCon
       value={levels.faderPosition(value)}
       unity={levels.faderPosition(1)}
       marks={levels.faderMarks}
-      display={formatDb(levels.toDb(value))}
+      level={formatDb(levels.toDb(value))}
       onChange={(position) => onChange(levels.faderAmplitude(position))}
       onReset={() => onChange(defaultValue)}
     />
@@ -106,7 +108,8 @@ export function Trim({ label, levels, value, defaultValue, onChange, muted, onTo
       value={levels.trimDb(value)}
       unity={0}
       marks={levels.trimMarks}
-      display={muted ? "Muted" : formatDb(levels.trimDb(value))}
+      level={formatDb(levels.trimDb(value))}
+      display={muted ? "Muted" : undefined}
       onChange={(db) => onChange(levels.toAmplitude(db))}
       onReset={() => onChange(defaultValue)}
     >
