@@ -3,9 +3,17 @@
 // never redefines them; everything here is display logic.
 import type { WebtripModule } from "../../lib/webtrip";
 
+/** A labelled point on a slider, in the slider's own units. */
+export interface LevelMark {
+  value: number;
+  label: string;
+}
+
 export interface Levels {
-  /** Top of the faders, in dB. */
-  faderMaxDb: number;
+  /** Fader marks: silence at the bottom, then the points of the taper. */
+  faderMarks: readonly LevelMark[];
+  /** Trim marks, in dB, from its bottom to its top. */
+  trimMarks: readonly LevelMark[];
   /** Trim range, in dB. */
   trimMinDb: number;
   trimMaxDb: number;
@@ -27,6 +35,8 @@ export interface Levels {
 
 /** The trim's step, in dB. */
 export const TRIM_STEP_DB = 0.5;
+
+const TRIM_MARK_EVERY_DB = 12;
 
 // Below this position a fader is at −∞ (silence).
 const FADER_SILENT_BELOW = 0.05;
@@ -68,7 +78,18 @@ export function levelsFor(m: WebtripModule): Levels {
   const trimMinDb = m.inputTrimMinDb();
   const trimMaxDb = m.inputGainMaxDb();
   const levels: Levels = {
-    faderMaxDb,
+    // The bottom mark is silence, so it takes the place of the taper's first point.
+    faderMarks: [
+      { value: 0, label: formatMark(-Infinity) },
+      ...taper.slice(1).map(([value, db]) => ({ value, label: formatMark(db) })),
+    ],
+    trimMarks: Array.from(
+      { length: Math.floor((trimMaxDb - trimMinDb) / TRIM_MARK_EVERY_DB) + 1 },
+      (_, i) => {
+        const db = trimMinDb + i * TRIM_MARK_EVERY_DB;
+        return { value: db, label: formatMark(db) };
+      },
+    ),
     trimMinDb,
     trimMaxDb,
     meterMinDbfs: m.meterMinDbfs(),
@@ -99,6 +120,9 @@ export function formatSignedDb(db: number): string {
   if (rounded === 0) return "0.0";
   return `${rounded > 0 ? "+" : MINUS}${Math.abs(rounded).toFixed(1)}`;
 }
+
+/** `formatSignedDb` without a trailing ".0", for scale marks: "−12", "0", "+6" or "−∞". */
+export const formatMark = (db: number) => formatSignedDb(db).replace(/\.0$/, "");
 
 /** A dB readout: `formatSignedDb` plus the unit ("−∞" for silence has none). */
 export function formatDb(db: number): string {

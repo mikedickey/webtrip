@@ -1,5 +1,5 @@
-import type { CSSProperties, ReactNode } from "react";
-import { formatDb, formatSignedDb, TRIM_STEP_DB, type Levels } from "./levels";
+import { useId, type CSSProperties, type ReactNode } from "react";
+import { formatDb, TRIM_STEP_DB, type LevelMark, type Levels } from "./levels";
 
 interface SliderProps {
   label: string;
@@ -7,9 +7,10 @@ interface SliderProps {
   max: number;
   step: number;
   value: number;
-  /** Labels at each end of the track. */
-  minLabel: string;
-  maxLabel: string;
+  /** The value at 0 dB, which gets a line. */
+  unity: number;
+  /** Labels under the slider. */
+  marks: readonly LevelMark[];
   /** Formatted value shown next to the label (e.g. "+3.0 dB", "−∞"). */
   display: string;
   onChange: (value: number) => void;
@@ -19,29 +20,39 @@ interface SliderProps {
   children?: ReactNode;
 }
 
-function Slider({ label, min, max, step, value, minLabel, maxLabel, display, onChange, onReset, children }: SliderProps) {
-  const fill = ((value - min) / (max - min)) * 100;
+function Slider({ label, min, max, step, value, unity, marks, display, onChange, onReset, children }: SliderProps) {
+  const id = useId();
+  // Where a value sits along the travel (0..1); demo.css turns it into a position.
+  const at = (v: number) => ({ "--fraction": (v - min) / (max - min) }) as CSSProperties;
   return (
     <div className="slider-group">
       <div className="slider-header">
-        <label className="slider-label">{label}</label>
+        <label className="slider-label" htmlFor={id}>{label}</label>
         {children}
         <span className="slider-value">{display}</span>
       </div>
-      <div className="slider-wrapper">
-        <span className="slider-bound">{minLabel}</span>
+      <div className="fader">
+        <span aria-hidden className="fader-slot">
+          <span className="fader-fill" style={at(value)} />
+        </span>
+        <span aria-hidden className="fader-unity" style={at(unity)} />
+        {marks.map((mark) => (
+          <span key={mark.value} aria-hidden className="fader-mark" style={at(mark.value)}>
+            {mark.label}
+          </span>
+        ))}
         <input
+          id={id}
           type="range"
-          className="gain-slider"
+          className="fader-input"
           min={min}
           max={max}
           step={step}
           value={value}
-          style={{ "--slider-fill": `${fill}%` } as CSSProperties}
+          aria-valuetext={display}
           onChange={(e) => onChange(parseFloat(e.target.value))}
           onDoubleClick={onReset}
         />
-        <span className="slider-bound">{maxLabel}</span>
       </div>
     </div>
   );
@@ -67,8 +78,8 @@ export function Fader({ label, levels, value, defaultValue, onChange }: LevelCon
       max={1}
       step={0.001}
       value={levels.faderPosition(value)}
-      minLabel={formatDb(-Infinity)}
-      maxLabel={formatSignedDb(levels.faderMaxDb)}
+      unity={levels.faderPosition(1)}
+      marks={levels.faderMarks}
       display={formatDb(levels.toDb(value))}
       onChange={(position) => onChange(levels.faderAmplitude(position))}
       onReset={() => onChange(defaultValue)}
@@ -93,8 +104,8 @@ export function Trim({ label, levels, value, defaultValue, onChange, muted, onTo
       max={levels.trimMaxDb}
       step={TRIM_STEP_DB}
       value={levels.trimDb(value)}
-      minLabel={formatSignedDb(levels.trimMinDb)}
-      maxLabel={formatSignedDb(levels.trimMaxDb)}
+      unity={0}
+      marks={levels.trimMarks}
       display={muted ? "Muted" : formatDb(levels.trimDb(value))}
       onChange={(db) => onChange(levels.toAmplitude(db))}
       onReset={() => onChange(defaultValue)}
