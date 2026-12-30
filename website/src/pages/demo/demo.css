@@ -620,122 +620,131 @@
   text-align: right;
 }
 
-.slider-wrapper {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.slider-bound {
-  font-family: 'JetBrains Mono', monospace;
-  font-size: 9px;
-  color: var(--text-muted);
-  min-width: 20px;
-  text-align: center;
-}
-
-/* Custom Range Slider */
-.gain-slider {
-  --slider-fill: 50%;
-
-  flex: 1;
-  -webkit-appearance: none;
-  appearance: none;
-  height: 6px;
-  background: var(--bg-secondary);
-  border: 1px solid var(--border-color);
-  border-radius: 3px;
-  outline: none;
-  cursor: pointer;
+/* A mixer's fader: a recessed slot, a glowing fill and a cap. Matches the live
+   room's LevelSlider in jacktrip-nextjs, so its colors aren't the site's
+   variables. The range input is transparent and on top; only its cap shows. */
+.fader {
   position: relative;
+  height: 26px;
+  margin-bottom: 15px;
 }
 
-.gain-slider::-webkit-slider-runnable-track {
-  height: 6px;
+.fader-slot {
+  position: absolute;
+  top: 9px;
+  right: 0;
+  left: 0;
+  height: 8px;
+  background: #020617;
+  border: 1px solid #334155;
+  border-radius: 4px;
+  box-shadow: inset 0 1px 3px #000;
+}
+
+/* The cap stays inside the slot, so its center moves from 11px to 11px before
+   the end: half of its 22px. --fraction is set by Slider.tsx. */
+.fader-fill,
+.fader-unity,
+.fader-mark {
+  --center: calc(11px + (100% - 22px) * var(--fraction));
+
+  position: absolute;
+}
+
+.fader-fill {
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: var(--center);
+  background: #6d55f5;
   border-radius: 3px;
-  background: linear-gradient(
-    90deg,
-    var(--accent) 0%,
-    var(--accent) var(--slider-fill),
-    var(--bg-secondary) var(--slider-fill),
-    var(--bg-secondary) 100%
-  );
+  box-shadow: 0 0 8px #6d55f5;
 }
 
-.gain-slider::-moz-range-track {
-  height: 6px;
-  border-radius: 3px;
-  background: linear-gradient(
-    90deg,
-    var(--accent) 0%,
-    var(--accent) var(--slider-fill),
-    var(--bg-secondary) var(--slider-fill),
-    var(--bg-secondary) 100%
-  );
+/* Half a pixel centers the line without blurring it. */
+.fader-unity {
+  top: -1px;
+  bottom: -1px;
+  left: calc(var(--center) - 0.5px);
+  width: 1px;
+  background: rgba(226, 232, 240, 0.55);
 }
 
-.gain-slider::-webkit-slider-thumb {
+.fader-mark {
+  top: calc(100% + 4px);
+  left: var(--center);
+  transform: translateX(-50%);
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11px;
+  line-height: 1;
+  color: #94a3b8;
+  white-space: nowrap;
+}
+
+.fader-input {
   -webkit-appearance: none;
   appearance: none;
-  width: 16px;
-  height: 16px;
-  background: linear-gradient(135deg, #fff 0%, #e0e0e0 100%);
-  border: 2px solid var(--accent);
-  border-radius: 50%;
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  outline: none;
   cursor: grab;
-  box-shadow:
-    0 2px 6px rgba(0, 0, 0, 0.3),
-    0 0 0 2px var(--accent-glow);
-  transition: all 0.15s ease;
-  margin-top: -5px;
 }
 
-.gain-slider::-moz-range-thumb {
-  width: 16px;
-  height: 16px;
-  background: linear-gradient(135deg, #fff 0%, #e0e0e0 100%);
-  border: 2px solid var(--accent);
-  border-radius: 50%;
-  cursor: grab;
-  box-shadow:
-    0 2px 6px rgba(0, 0, 0, 0.3),
-    0 0 0 2px var(--accent-glow);
-  transition: all 0.15s ease;
-}
-
-.gain-slider::-webkit-slider-thumb:hover {
-  transform: scale(1.1);
-  box-shadow:
-    0 3px 10px rgba(0, 0, 0, 0.4),
-    0 0 0 4px var(--accent-glow);
-}
-
-.gain-slider::-moz-range-thumb:hover {
-  transform: scale(1.1);
-  box-shadow:
-    0 3px 10px rgba(0, 0, 0, 0.4),
-    0 0 0 4px var(--accent-glow);
-}
-
-.gain-slider::-webkit-slider-thumb:active {
+.fader-input:active {
   cursor: grabbing;
-  transform: scale(0.95);
 }
 
-.gain-slider::-moz-range-thumb:active {
-  cursor: grabbing;
-  transform: scale(0.95);
+/* Browsers drop a rule with a selector they don't know, so each engine needs
+   its own copy. */
+.fader-input::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  box-sizing: border-box;
+  width: 22px;
+  height: 26px;
+  border: 1px solid #64748b;
+  border-radius: 4px;
+  background:
+    linear-gradient(90deg, transparent 46%, #a99bff 46%, #a99bff 54%, transparent 54%),
+    linear-gradient(#64748b, #334155);
+  box-shadow: 0 2px 6px #000a;
+  transition: filter 0.15s;
 }
 
-.gain-slider:focus {
-  box-shadow: 0 0 0 2px var(--accent-glow);
+.fader-input::-moz-range-thumb {
+  box-sizing: border-box;
+  width: 22px;
+  height: 26px;
+  border: 1px solid #64748b;
+  border-radius: 4px;
+  background:
+    linear-gradient(90deg, transparent 46%, #a99bff 46%, #a99bff 54%, transparent 54%),
+    linear-gradient(#64748b, #334155);
+  box-shadow: 0 2px 6px #000a;
+  transition: filter 0.15s;
 }
 
-.gain-slider:focus::-webkit-slider-thumb {
-  box-shadow:
-    0 2px 6px rgba(0, 0, 0, 0.3),
-    0 0 0 4px var(--accent-glow),
-    0 0 16px var(--accent-glow);
+.fader-input:hover::-webkit-slider-thumb,
+.fader-input:active::-webkit-slider-thumb {
+  filter: brightness(1.25);
+}
+
+.fader-input:hover::-moz-range-thumb,
+.fader-input:active::-moz-range-thumb {
+  filter: brightness(1.25);
+}
+
+.fader-input:focus-visible::-webkit-slider-thumb {
+  outline: 2px solid #c4b9ff;
+  outline-offset: 2px;
+}
+
+.fader-input:focus-visible::-moz-range-thumb {
+  outline: 2px solid #c4b9ff;
+  outline-offset: 2px;
 }
 
 /* Loading state */
