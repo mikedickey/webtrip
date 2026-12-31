@@ -323,6 +323,11 @@
 }
 
 /* Small helper text below a control */
+.demo-page .range-input {
+  width: 100%;
+  accent-color: var(--accent);
+}
+
 .device-note {
   font-size: 10px;
   color: var(--text-muted);

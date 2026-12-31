@@ -1232,6 +1232,7 @@ pub fn handle_worker_message(msg: JsValue) -> js_sys::Promise {
 
 #[cfg(test)]
 mod tests {
+    use webtrip_core::stream::regulator::JitterBuffer;
     use super::*;
     use webtrip_core::network::protocol::HEADER_SIZE;
 
@@ -1279,7 +1280,7 @@ mod tests {
     /// pushed and the loop must stop.
     #[test]
     fn deliver_datagram_skips_push_when_running_cleared_after_read() {
-        let regulator = Regulator::with_params(1, 128, 48_000, 5.0);
+        let regulator = Regulator::with_params(1, 128, 48_000, JitterBuffer::Fixed { tolerance_ms: 5.0 });
         let mut samples = Vec::new();
         let mut stats = WebTransportWorkerStats::default();
         let audio: Vec<f32> = (0..128).map(|i| (i as f32) / 128.0).collect();
@@ -1308,7 +1309,7 @@ mod tests {
     /// Symmetric case: still running after the read → deliver as usual.
     #[test]
     fn deliver_datagram_pushes_when_still_running_after_read() {
-        let regulator = Regulator::with_params(1, 128, 48_000, 5.0);
+        let regulator = Regulator::with_params(1, 128, 48_000, JitterBuffer::Fixed { tolerance_ms: 5.0 });
         let mut samples = Vec::new();
         let mut stats = WebTransportWorkerStats::default();
         let audio: Vec<f32> = (0..128).map(|i| (i as f32) / 128.0).collect();
@@ -1357,7 +1358,7 @@ mod tests {
         // regulator adopted its channel count from the peer, this fixture
         // reproduced the production bug: the local toggle's channel count
         // permanently silenced a peer whose count differed from it.
-        let regulator = Regulator::with_params(2, 128, 48_000, 5.0);
+        let regulator = Regulator::with_params(2, 128, 48_000, JitterBuffer::Fixed { tolerance_ms: 5.0 });
         let mut samples = Vec::new();
         let mut stats = WebTransportWorkerStats::default();
         assert!(!regulator.is_initialized());

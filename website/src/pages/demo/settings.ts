@@ -1,15 +1,20 @@
-import type { AudioDevices, DeviceInfo } from "../../lib/webtrip";
+import type { AudioDevices, DeviceInfo, JitterBuffer } from "../../lib/webtrip";
 import type { Levels } from "./levels";
 
 export type TransportChoice = "auto" | "webrtc" | "webtransport";
 export type CaptureMode = "mixToMono" | "stereo" | "mono";
+export type JitterMode = JitterBuffer["mode"];
 
-// Server host, port, client name and transport: restored whenever saved.
+// Server, client name, transport and jitter buffer: restored whenever saved.
 export interface ConnectionSettings {
   serverHost: string;
   serverPort: string;
   clientName: string;
   transportChoice: TransportChoice;
+  // Each mode keeps its own milliseconds, so switching back restores them.
+  jitterMode: JitterMode;
+  headroomMs: number;
+  toleranceMs: number;
 }
 
 // Device selection plus everything tuned for those devices: restored only
@@ -40,6 +45,15 @@ const STORAGE_KEY = "webtrip.demo.settings.v2";
 
 const TRANSPORT_CHOICES: readonly TransportChoice[] = ["auto", "webrtc", "webtransport"];
 const CAPTURE_MODE_CHOICES: readonly CaptureMode[] = ["mixToMono", "stereo", "mono"];
+const JITTER_MODE_CHOICES: readonly JitterMode[] = ["auto", "autoWithHeadroom", "fixed"];
+
+export const MAX_JITTER_MS = 100;
+
+export function jitterBufferFor(mode: JitterMode, headroomMs: number, toleranceMs: number): JitterBuffer {
+  if (mode === "autoWithHeadroom") return { mode, headroomMs };
+  if (mode === "fixed") return { mode, toleranceMs };
+  return { mode };
+}
 
 // Keep the current selection if the device is still present, otherwise fall
 // back to the first listed device.
@@ -55,6 +69,9 @@ export function defaultSettings(devices: AudioDevices): Settings {
     serverPort: "4464",
     clientName: "",
     transportChoice: "auto",
+    jitterMode: "auto",
+    headroomMs: 5,
+    toleranceMs: 20,
     inputDeviceId: pickDevice(devices.inputDevices, ""),
     outputDeviceId: pickDevice(devices.outputDevices, ""),
     agc: false,
@@ -90,6 +107,10 @@ function sanitize(raw: unknown, fallback: Settings, levels: Levels): Settings {
     const v = amplitude(k, max);
     return v > 0 ? Math.max(v, levels.toAmplitude(levels.trimMinDb)) : (fallback[k] as number);
   };
+  const milliseconds = (k: keyof Settings, min: number) => {
+    const v = num(k);
+    return v >= min && v <= MAX_JITTER_MS ? v : (fallback[k] as number);
+  };
   const oneOf = <T extends string | null>(k: keyof Settings, allowed: readonly T[]) =>
     allowed.includes(r[k] as T) ? (r[k] as T) : (fallback[k] as T);
   return {
@@ -97,6 +118,9 @@ function sanitize(raw: unknown, fallback: Settings, levels: Levels): Settings {
     serverPort: str("serverPort"),
     clientName: str("clientName"),
     transportChoice: oneOf("transportChoice", TRANSPORT_CHOICES),
+    jitterMode: oneOf("jitterMode", JITTER_MODE_CHOICES),
+    headroomMs: milliseconds("headroomMs", 0),
+    toleranceMs: milliseconds("toleranceMs", 1),
     inputDeviceId: str("inputDeviceId"),
     outputDeviceId: str("outputDeviceId"),
     agc: bool("agc"),
@@ -133,6 +157,9 @@ export function resolveSettings(saved: unknown, devices: AudioDevices, levels: L
     serverPort: s.serverPort,
     clientName: s.clientName,
     transportChoice: s.transportChoice,
+    jitterMode: s.jitterMode,
+    headroomMs: s.headroomMs,
+    toleranceMs: s.toleranceMs,
   };
 }
 

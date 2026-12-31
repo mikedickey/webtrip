@@ -77,9 +77,9 @@ run on different threads, sharing the regulator through an `Arc`):
 ```rust
 use webtrip_core::limits::{MAX_WIRE_CHANNELS, WIRE_SAMPLE_RATE};
 use webtrip_core::network::protocol::AudioPacket;
-use webtrip_core::stream::regulator::{PushOutcome, Regulator};
+use webtrip_core::stream::regulator::{JitterBuffer, PushOutcome, Regulator};
 
-let regulator = Regulator::with_params(2, 64, WIRE_SAMPLE_RATE, -1.0);
+let regulator = Regulator::with_params(2, 64, WIRE_SAMPLE_RATE, JitterBuffer::Auto);
 let datagram = AudioPacket::stereo(0, 0, vec![0.25; 64 * 2]).serialize()?;
 
 // Network thread: decode, then push with the header's shape and the arrival time.

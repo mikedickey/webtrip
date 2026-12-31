@@ -5,10 +5,10 @@
 // loading the local build keeps the demo on the current source. Routing the specifier through
 // a variable keeps TypeScript and Vite from resolving it at build time; types
 // come from the wasm-pack-generated declarations instead.
-import type { AudioParams, DeviceInfo, WebTripSession } from "../../../pkg/webtrip";
+import type { AudioParams, DeviceInfo, JitterBuffer, WebTripSession } from "../../../pkg/webtrip";
 
 export type WebtripModule = typeof import("../../../pkg/webtrip");
-export type { AudioParams, DeviceInfo, WebTripSession };
+export type { AudioParams, DeviceInfo, JitterBuffer, WebTripSession };
 
 export interface AudioDevices {
   inputDevices: DeviceInfo[];

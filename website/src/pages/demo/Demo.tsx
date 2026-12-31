@@ -13,11 +13,14 @@ import { levelsFor } from "./levels";
 import StatsPanel from "./StatsPanel";
 import {
   defaultSettings,
+  jitterBufferFor,
   loadSavedSettings,
   pickDevice,
+  MAX_JITTER_MS,
   resolveSettings,
   saveSettings,
   type CaptureMode,
+  type JitterMode,
   type Settings,
   type TransportChoice,
 } from "./settings";
@@ -176,6 +179,9 @@ export default function Demo() {
   const [serverPort, setServerPort] = useState("4464");
   const [clientName, setClientName] = useState("");
   const [transportChoice, setTransportChoice] = useState<TransportChoice>("auto");
+  const [jitterMode, setJitterMode] = useState<JitterMode>("auto");
+  const [headroomMs, setHeadroomMs] = useState(5);
+  const [toleranceMs, setToleranceMs] = useState(20);
   const [activeTransport, setActiveTransport] = useState<"webrtc" | "webtransport">("webrtc");
   const [inputDeviceId, setInputDeviceId] = useState("");
   const [outputDeviceId, setOutputDeviceId] = useState("");
@@ -225,6 +231,9 @@ export default function Demo() {
     setServerPort(s.serverPort);
     setClientName(s.clientName);
     setTransportChoice(s.transportChoice);
+    setJitterMode(s.jitterMode);
+    setHeadroomMs(s.headroomMs);
+    setToleranceMs(s.toleranceMs);
     setInputDeviceId(s.inputDeviceId);
     setOutputDeviceId(s.outputDeviceId);
     setAgc(s.agc);
@@ -247,14 +256,21 @@ export default function Demo() {
     if (phase !== "ready") return;
     saveSettings({
       serverHost, serverPort, clientName, transportChoice,
+      jitterMode, headroomMs, toleranceMs,
       inputDeviceId, outputDeviceId, agc, echo, noise, captureMode,
       inputGain: trimGain, inputMuted, outputVolume, monitorMix,
     });
   }, [
     phase, serverHost, serverPort, clientName, transportChoice,
+    jitterMode, headroomMs, toleranceMs,
     inputDeviceId, outputDeviceId, agc, echo, noise, captureMode,
     trimGain, inputMuted, outputVolume, monitorMix,
   ]);
+
+  // Unlike the other connection settings, this one can change at any time.
+  useEffect(() => {
+    engine?.session.setJitterBuffer(jitterBufferFor(jitterMode, headroomMs, toleranceMs));
+  }, [engine, jitterMode, headroomMs, toleranceMs]);
 
   // Bumped by the retry button on the engine-error screen; getDemoEngine()
   // clears its cache on failure, so re-running the effect starts a fresh load.
@@ -666,6 +682,38 @@ export default function Demo() {
             </option>
           </select>
         </div>
+
+        <div className="control-group">
+          <label className="label" htmlFor="jitter-buffer">Jitter Buffer</label>
+          <select
+            id="jitter-buffer"
+            className="select"
+            value={jitterMode}
+            onChange={(e) => setJitterMode(e.target.value as JitterMode)}
+          >
+            <option value="auto">Auto</option>
+            <option value="autoWithHeadroom">Auto with fixed headroom</option>
+            <option value="fixed">Fixed</option>
+          </select>
+        </div>
+        {jitterMode !== "auto" && (
+          <div className="control-group">
+            <label className="label" htmlFor="jitter-ms">
+              {jitterMode === "fixed" ? `Tolerance: ${toleranceMs} ms` : `Headroom: ${headroomMs} ms`}
+            </label>
+            <input
+              id="jitter-ms"
+              type="range"
+              className="range-input"
+              min={jitterMode === "fixed" ? 1 : 0}
+              max={MAX_JITTER_MS}
+              value={jitterMode === "fixed" ? toleranceMs : headroomMs}
+              onChange={(e) =>
+                (jitterMode === "fixed" ? setToleranceMs : setHeadroomMs)(Number(e.target.value))
+              }
+            />
+          </div>
+        )}
 
         <div className="connection-buttons">
           <button

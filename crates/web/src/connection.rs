@@ -14,16 +14,12 @@ use std::rc::Rc;
 use webtrip_core::limits::{MAX_CONNECTIONS, MAX_WIRE_FRAMES_PER_CALLBACK, WIRE_SAMPLE_RATE};
 use webtrip_core::network::transport::{Transport, TransportType};
 use webtrip_core::session_stats::{build_connection_stats, ConnectionStats};
-use webtrip_core::stream::regulator::Regulator;
+use webtrip_core::stream::regulator::{JitterBuffer, Regulator};
 use webtrip_core::stream::ring_buffer::RingBuffer;
 use webtrip_core::stream::shared_ptr::SharedPtr;
 
 /// The published transport, shared with the audio-callback tick closure.
 pub(crate) type TransportSlot = Rc<RefCell<Option<Box<dyn Transport>>>>;
-
-/// Initial tolerance the regulator is built with: negative asks for the
-/// auto-adaptive tolerance and headroom.
-const REGULATOR_TOLERANCE_MS: f64 = -500.0;
 
 /// The buffers one connection moves audio through: the send ring (worklet →
 /// network) and the regulator (network → worklet). Both are shared with other
@@ -38,11 +34,11 @@ impl StreamBuffers {
     /// Buffers for a connection that sends `send_channels` wide. The
     /// regulator starts at `receive_channels` and `receive_fpp`, which it
     /// replaces with the peer's from its first packet.
-    pub(crate) fn new(send_channels: u8, receive_channels: u8, receive_fpp: usize) -> Self {
+    pub(crate) fn new(send_channels: u8, receive_channels: u8, receive_fpp: usize, jitter_buffer: JitterBuffer) -> Self {
         let ring = Box::new(RingBuffer::new());
         ring.set_wire_format(send_channels);
         let regulator = Box::new(
-            Regulator::with_params(receive_channels as usize, receive_fpp, WIRE_SAMPLE_RATE, REGULATOR_TOLERANCE_MS)
+            Regulator::with_params(receive_channels as usize, receive_fpp, WIRE_SAMPLE_RATE, jitter_buffer)
                 .with_callback_capacity(MAX_WIRE_FRAMES_PER_CALLBACK),
         );
         Self { ring, regulator }

@@ -1894,7 +1894,9 @@ version = "0.2.8"
 dependencies = [
  "log",
  "rubato",
+ "serde",
  "serde_json",
+ "tsify-next",
  "wasm-bindgen",
 ]
 

@@ -38,60 +38,73 @@ pub enum Period {
     P2048 = 2048,
 }
 
-/// Network jitter-buffer size, in packets. Wire value = packet count.
+/// The `queueBuffer` setting of a studio or device. A larger value absorbs
+/// more jitter from unstable connections at the cost of added latency.
 ///
-/// A larger queue absorbs more jitter from unstable connections at the cost of
-/// added latency.
+/// What the number means depends on who reads it. It copies JackTrip's `-q`
+/// option, which changes meaning with other settings:
+///
+/// | Reader | `0` | `N` |
+/// |---|---|---|
+/// | Studios, and the clients that connect to them | automatic | automatic, plus `N` ms of headroom |
+/// | Devices with [`BufferStrategy::Broadcast`] (3) | automatic, plus 3 ms of headroom | a fixed tolerance of `N` ms |
+/// | Devices with other strategies | automatic | a fixed queue of `N` packets |
+///
+/// For a session in a studio, `webtrip::web::JitterBuffer::Auto` matches `0`
+/// and `AutoWithHeadroom` matches any other value.
+///
+/// These variants are the values the REST API documents. A studio can be saved
+/// with others, up to at least 100, which this type does not deserialize.
 #[cfg_attr(feature = "wasm", derive(Tsify))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize_repr, Deserialize_repr)]
 #[cfg_attr(feature = "wasm", tsify(into_wasm_abi, from_wasm_abi))]
 #[repr(u8)]
 pub enum QueueBuffer {
-    /// `0`: no fixed queue size (the API does not define a packet count for it)
+    /// `0`: automatic
     Q0 = 0,
-    /// 2 packets (`2`)
+    /// `2`
     Q2 = 2,
-    /// 3 packets (`3`)
+    /// `3`
     Q3 = 3,
-    /// 4 packets (`4`)
+    /// `4`
     #[default]
     Q4 = 4,
-    /// 5 packets (`5`)
+    /// `5`
     Q5 = 5,
-    /// 6 packets (`6`)
+    /// `6`
     Q6 = 6,
-    /// 7 packets (`7`)
+    /// `7`
     Q7 = 7,
-    /// 8 packets (`8`)
+    /// `8`
     Q8 = 8,
-    /// 10 packets (`10`)
+    /// `10`
     Q10 = 10,
-    /// 12 packets (`12`)
+    /// `12`
     Q12 = 12,
-    /// 14 packets (`14`)
+    /// `14`
     Q14 = 14,
-    /// 16 packets (`16`)
+    /// `16`
     Q16 = 16,
-    /// 18 packets (`18`)
+    /// `18`
     Q18 = 18,
-    /// 20 packets (`20`)
+    /// `20`
     Q20 = 20,
-    /// 22 packets (`22`)
+    /// `22`
     Q22 = 22,
-    /// 24 packets (`24`)
+    /// `24`
     Q24 = 24,
-    /// 26 packets (`26`)
+    /// `26`
     Q26 = 26,
-    /// 28 packets (`28`)
+    /// `28`
     Q28 = 28,
-    /// 30 packets (`30`)
+    /// `30`
     Q30 = 30,
-    /// 32 packets (`32`)
+    /// `32`
     Q32 = 32,
 }
 
 /// Network jitter-buffer strategy, passed through to JackTrip's
-/// `--bufstrategy` option.
+/// `--bufstrategy` option. Studios ignore it and always use 3.
 #[cfg_attr(feature = "wasm", derive(Tsify))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize_repr, Deserialize_repr)]
 #[cfg_attr(feature = "wasm", tsify(into_wasm_abi, from_wasm_abi))]
