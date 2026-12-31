@@ -341,10 +341,11 @@ output; see
 The demo (`website/src/pages/demo/Demo.tsx`) is one client of the model above.
 It probes the selected devices on first render, whenever the selection
 changes, and on `navigator.mediaDevices`'s `devicechange` event (which also
-re-lists devices). Probes are skipped while the settings are locked (from the
-start of a connect until the session is back to idle): counts only apply at
-the next connect, and opening the input with `getUserMedia` beside a live
-capture may disturb its track. A probe skipped while locked runs once the
+re-lists devices). Probes do not run on their own from the start of a connect
+until the session is back to idle, because opening the input with
+`getUserMedia` beside a live capture may disturb its track. An audio restart
+(below) probes a newly selected device once it has stopped capture; any other
+skipped probe runs once the
 session is idle again. It always asks for 2 receive channels, and uses 2 output
 channels when the output device supports at least 2, otherwise 1. Connect
 stays disabled until both probes have resolved. A probe that fails logs a
@@ -364,12 +365,17 @@ browser reports no channel count.
 | Stereo | 2 | 2 | 1:1 (rule 4) |
 | Mono | 1 | 1 | identity; the worklet node keeps only channel 0 |
 
-The demo applies all four counts in `handleConnect`, right before
-`connect`; Connect is only enabled while the session is `Idle`, so the
-setters always take effect. So a remount never needs to re-sync the
-module-singleton session. Connection and device settings are locked from
-connect start until the session is back to idle; gain, volume, and monitor
-mix stay live.
+The demo applies all four counts when it connects, right before `connect`, while
+the session is `Idle` and audio is stopped, so the setters always take effect
+and a remount never needs to re-sync the module-singleton session.
+
+The devices, processing toggles and capture mode can also change while
+connected (`syncAudio`). The demo then stops audio, applies the device counts
+and starts audio again, leaving the connection up. Switching to or from Stereo
+changes the send count, which is fixed for a connection, so that disconnects and
+reconnects instead. Host, port, client name and transport stay locked until the
+session is back to idle, and Restore Defaults leaves them alone until then; gain,
+volume, and monitor mix are always live.
 
 ---
 
@@ -440,4 +446,4 @@ mix stay live.
 | Wire protocol header (bytes 14/15, payload sizing) | `crates/core/src/network/protocol.rs` |
 | Peer channel-count adoption (jitter buffer) | `crates/core/src/stream/regulator.rs` |
 | Per-transport packet framing at the send/receive counts | `crates/web/src/network/webrtc.rs`, `crates/web/src/network/webtransport.rs`, `crates/web/src/network/webtransport_worker.rs` |
-| Demo UI: probing, `devicechange`, capture modes, config locking | `website/src/pages/demo/Demo.tsx` |
+| Demo UI: probing, `devicechange`, capture modes, config locking, audio restart | `website/src/pages/demo/Demo.tsx` |
