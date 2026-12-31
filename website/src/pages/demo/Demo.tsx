@@ -93,9 +93,10 @@ function errorMessage(error: unknown): string {
 }
 
 // The channel count of a selected device, probed whenever the id or probe
-// nonce changes. undefined means "not yet known" (a probe is in flight), null
-// that the browser reports no count. A failed probe assumes 2: capture and
-// playback clamp to what the device really grants, so this never over-requests.
+// nonce changes. undefined means "not yet known" (this device's probe is still
+// to run or in flight), null that the browser reports no count. A failed probe
+// assumes 2: capture and playback clamp to what the device really grants, so
+// this never over-requests.
 //
 // Nothing is probed on its own while `locked`: the input probe's getUserMedia
 // on a device that is already capturing may disturb the live track. An audio
@@ -109,13 +110,15 @@ function useDeviceChannels<T extends number | undefined>(
   locked: boolean,
   kind: "input" | "output",
 ): [channels: number | null | undefined, probeNow: (deviceId: string) => Promise<number | null>] {
-  const [channels, setChannels] = useState<number | null | undefined>(undefined);
+  // Kept with the device it describes: while locked, the selection can change
+  // well before the new device is probed.
+  const [probed, setProbed] = useState<{ deviceId: string; count: number | null } | null>(null);
   const latest = useRef<{ key: string; count: Promise<number | null> } | null>(null);
   const probeNow = useCallback(
     (id: string) => {
       const key = `${id}\n${probeNonce}`;
       if (latest.current?.key === key) return latest.current.count;
-      setChannels(undefined);
+      setProbed(null);
       const count = (probe ? probe(id || undefined) : Promise.resolve(2))
         .catch((error: unknown) => {
           console.warn(`Failed to probe ${kind} device channels:`, error);
@@ -124,7 +127,7 @@ function useDeviceChannels<T extends number | undefined>(
         .then((n) => n ?? null);
       latest.current = { key, count };
       void count.then((n) => {
-        if (latest.current?.key === key) setChannels(n);
+        if (latest.current?.key === key) setProbed({ deviceId: id, count: n });
       });
       return count;
     },
@@ -133,7 +136,7 @@ function useDeviceChannels<T extends number | undefined>(
   useEffect(() => {
     if (probe && !locked) void probeNow(deviceId);
   }, [probe, probeNow, deviceId, locked]);
-  return [channels, probeNow];
+  return [probed?.deviceId === deviceId ? probed.count : undefined, probeNow];
 }
 
 function ToggleButton({
