@@ -63,6 +63,7 @@ use crate::audio::engine::{close_audio_context_now, resume_context, route_output
 use crate::tick_clock::{TickClock, TickSource};
 use webtrip_core::audio::params::AudioParamsHandle;
 use webtrip_core::limits::{MAX_DEVICE_CHANNELS, MAX_WIRE_CHANNELS};
+use webtrip_core::stream::regulator::JitterBuffer;
 use webtrip_core::stream::regulator::Regulator;
 use webtrip_core::session_stats::aggregate_session_stats;
 use webtrip_core::stream::ring_buffer::RingBuffer;
@@ -418,6 +419,8 @@ pub struct WebTripSession {
     send_channels: Cell<u8>,
     /// Channels asked back from the peer (advertised in every outbound header)
     receive_channels: Cell<u8>,
+    /// Kept for connections opened later; see `setJitterBuffer`.
+    jitter_buffer: Cell<JitterBuffer>,
     /// Input device channels to capture (the first N, clamped to the device)
     input_channels: Cell<u8>,
     /// Output device channels to play to (the first N, clamped to the device)
@@ -475,6 +478,7 @@ impl WebTripSession {
             receive_fpp,
             send_channels: Cell::new(send_channels),
             receive_channels: Cell::new(receive_channels),
+            jitter_buffer: Cell::new(JitterBuffer::Auto),
             input_channels: Cell::new(2),
             output_channels: Cell::new(2),
             on_state_change: Rc::new(RefCell::new(None)),
@@ -568,6 +572,17 @@ impl WebTripSession {
     #[wasm_bindgen(js_name = getReceiveChannels)]
     pub fn get_receive_channels(&self) -> u8 {
         self.receive_channels.get()
+    }
+
+    /// Set how long the jitter buffer waits for packets (default
+    /// `{ mode: "auto" }`). Takes effect at any time, on live connections and
+    /// on later ones; see [`JitterBuffer`].
+    #[wasm_bindgen(js_name = setJitterBuffer)]
+    pub fn set_jitter_buffer(&self, jitter_buffer: JitterBuffer) {
+        self.jitter_buffer.set(jitter_buffer);
+        for connection in self.connections.borrow().iter() {
+            connection.buffers.regulator.set_jitter_buffer(jitter_buffer);
+        }
     }
 
     /// Set how many input device channels to capture (default 2, at most 32):
@@ -1461,7 +1476,7 @@ impl WebTripSession {
         check_connection_capacity(self.connections.borrow().len()).map_err(|e| js_error(&e))?;
         let id = self.next_connection_id.get();
         self.next_connection_id.set(id + 1);
-        let buffers = StreamBuffers::new(self.send_channels.get(), self.receive_channels.get(), self.receive_fpp);
+        let buffers = StreamBuffers::new(self.send_channels.get(), self.receive_channels.get(), self.receive_fpp, self.jitter_buffer.get());
         self.connections.borrow_mut().push(Connection {
             id,
             transport: Rc::new(RefCell::new(None)),
@@ -2868,6 +2883,26 @@ mod tests {
         session.disconnect().await;
     }
 
+    /// The jitter buffer reaches a connection that is already up, and every
+    /// connection opened afterwards, whose regulator is new.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen_test]
+    async fn jitter_buffer_applies_to_live_and_later_connections() {
+        let session = new_session();
+        let wanted = JitterBuffer::AutoWithHeadroom { headroom_ms: 20.0 };
+        let applied = |session: &WebTripSession| session.connections.borrow()[0].buffers.regulator.jitter_buffer();
+        let connect = || session.connect_with_test_transport(true, Box::new(MockTransport::new()), CONNECT_TIMEOUT_MS);
+
+        connect().await.expect("connect should succeed");
+        session.set_jitter_buffer(wanted);
+        assert_eq!(applied(&session), wanted);
+
+        session.disconnect().await;
+        connect().await.expect("connect should succeed");
+        assert_eq!(applied(&session), wanted);
+        session.disconnect().await;
+    }
+
     /// Retired buffers are freed only when the replaced node's `"stopped"`
     /// acknowledgement arrives. A set no acknowledgement ever came for (as a
     /// close that timed out leaves) survives a *different* context's fulfilled
@@ -2878,7 +2913,7 @@ mod tests {
         let session = new_session();
 
         let (stopped, acknowledge) = gate();
-        session.retire_until_stopped(StreamBuffers::new(1, 2, 128), vec![stopped], None);
+        session.retire_until_stopped(StreamBuffers::new(1, 2, 128, JitterBuffer::Auto), vec![stopped], None);
         crate::test_support::sleep_ms(20).await;
         assert_eq!(session.retired_count(), 1, "buffers must stay alive until the node acknowledges");
 
@@ -2892,7 +2927,7 @@ mod tests {
         // kept, even across another connection's fulfilled close; a late
         // acknowledgement then frees it.
         let (never, late) = gate();
-        session.retire_until_stopped(StreamBuffers::new(1, 2, 128), vec![never], None);
+        session.retire_until_stopped(StreamBuffers::new(1, 2, 128, JitterBuffer::Auto), vec![never], None);
         session
             .connect_with_test_transport(true, Box::new(MockTransport::new()), CONNECT_TIMEOUT_MS)
             .await

@@ -19,11 +19,12 @@
 //! ```
 //! use std::sync::Arc;
 //! use webtrip_core::limits::MAX_WIRE_CHANNELS;
-//! use webtrip_core::stream::regulator::{PushOutcome, Regulator};
+//! use webtrip_core::stream::regulator::{JitterBuffer, PushOutcome, Regulator};
 //!
 //! // Stereo, 64 frames per packet, 48 kHz, auto tolerance with 1 ms headroom;
 //! // the audio callback asks for 128 frames at a time.
-//! let reg = Arc::new(Regulator::with_params(2, 64, 48_000, -1.0).with_callback_capacity(128));
+//! let jitter_buffer = JitterBuffer::AutoWithHeadroom { headroom_ms: 1.0 };
+//! let reg = Arc::new(Regulator::with_params(2, 64, 48_000, jitter_buffer).with_callback_capacity(128));
 //!
 //! // Network thread: push each decoded packet with its arrival time.
 //! let producer = Arc::clone(&reg);
@@ -96,6 +97,7 @@
 // unambiguous ordering, and handle the one case folding would have prevented
 // explicitly instead.
 
+use serde::{Deserialize, Serialize};
 use std::cell::UnsafeCell;
 use std::sync::atomic::{fence, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 
@@ -147,6 +149,8 @@ const AUTO_MAX_MS: f64 = 250.0;
 const AUTO_INIT_DURATION_MS: f64 = 3000.0;
 /// Scale factor for initial tolerance during init phase
 const AUTO_INIT_VAL_FACTOR: f64 = 0.5;
+/// A new stream's headroom does not grow before this
+const INITIAL_HEADROOM_WARMUP_MS: f64 = 6000.0;
 /// Window divisor for faster auto tracking
 const WINDOW_DIVISOR: usize = 8;
 /// Acceptable glitch rate before increasing headroom (0.6%)
@@ -853,6 +857,56 @@ pub struct RegulatorStats {
     pub packets_rejected: u64,
 }
 
+/// How a [`Regulator`] decides how long to wait for a packet (its tolerance).
+/// More tolerance hides more jitter at the cost of latency.
+///
+/// In JavaScript: `{ mode: "auto" }`,
+/// `{ mode: "autoWithHeadroom", headroomMs: 20 }` or
+/// `{ mode: "fixed", toleranceMs: 30 }`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[cfg_attr(feature = "wasm", derive(tsify_next::Tsify))]
+#[cfg_attr(feature = "wasm", tsify(from_wasm_abi))]
+pub enum JitterBuffer {
+    /// The tolerance adapts to the measured jitter. Extra headroom is added
+    /// when glitches persist.
+    #[default]
+    Auto,
+    /// The tolerance adapts to the measured jitter, plus a constant headroom.
+    AutoWithHeadroom {
+        /// Milliseconds added to the adapted tolerance. Zero adds none.
+        headroom_ms: f64,
+    },
+    /// The tolerance never adapts.
+    Fixed {
+        /// The tolerance, in milliseconds.
+        tolerance_ms: f64,
+    },
+}
+
+impl JitterBuffer {
+    /// Packed into one word so that a change is published atomically: the
+    /// mode above, its milliseconds (an `f32`) below. Negative and `NaN`
+    /// milliseconds become zero.
+    fn to_bits(self) -> u64 {
+        let (mode, ms) = match self {
+            Self::Auto => (0u64, 0.0),
+            Self::AutoWithHeadroom { headroom_ms } => (1, headroom_ms),
+            Self::Fixed { tolerance_ms } => (2, tolerance_ms),
+        };
+        (mode << 32) | u64::from((ms.max(0.0) as f32).to_bits())
+    }
+
+    fn from_bits(bits: u64) -> Self {
+        let ms = f64::from(f32::from_bits(bits as u32));
+        match bits >> 32 {
+            0 => Self::Auto,
+            1 => Self::AutoWithHeadroom { headroom_ms: ms },
+            _ => Self::Fixed { tolerance_ms: ms },
+        }
+    }
+}
+
 /// Regulator: Adaptive jitter buffer with Burg-based packet loss concealment.
 ///
 /// This is a Rust reimplementation of the JackTrip Regulator, designed for
@@ -967,6 +1021,10 @@ struct Shared {
     // payload/config based on one of these — `last_seq_in` / `PacketSlot::seq`
     // carry the Acquire/Release handshake.
     pub_tolerance_bits: AtomicU64,
+    /// The [`JitterBuffer`] last asked for, as `JitterBuffer::to_bits`. Set
+    /// from any thread; the consumer takes it up in its next pull. Relaxed:
+    /// it guards no other memory.
+    jitter_buffer_bits: AtomicU64,
     pub_headroom_bits: AtomicU64,
     pub_max_latency_bits: AtomicU64,
     pub_glitches: AtomicU64,
@@ -985,9 +1043,10 @@ struct ConsumerState {
     packets_in_past: usize,
     up_to_now: usize,
     beyond_now: usize,
-    // Configuration, fixed at construction
-    auto_mode: bool,
-    auto_headroom: f64,
+    /// The consumer's copy of `Shared::jitter_buffer_bits`.
+    jitter_buffer: JitterBuffer,
+    /// Whether the startup silence is over.
+    started_playing: bool,
     /// Crossfade ramps, `MAX_FPP` long, valid for `[..fpp]`.
     fade_up: Vec<f32>,
     fade_down: Vec<f32>,
@@ -1111,10 +1170,9 @@ impl Regulator {
     }
 
     /// Create a regulator with default parameters: mono, 128 frames per
-    /// packet, 48 kHz, auto tolerance with 1 ms headroom. Same as
-    /// `Regulator::with_params(1, 128, 48_000, -1.0)`.
+    /// packet, 48 kHz, auto tolerance with 1 ms headroom.
     pub fn new() -> Self {
-        Self::with_params(1, 128, 48000, -1.0)
+        Self::with_params(1, 128, 48000, JitterBuffer::AutoWithHeadroom { headroom_ms: 1.0 })
     }
 
     /// Create a regulator with specific parameters.
@@ -1128,33 +1186,25 @@ impl Regulator {
     ///   and [`MIN_FPP`](crate::limits::MIN_FPP)`..=`[`MAX_FPP`](crate::limits::MAX_FPP).
     /// - `sample_rate` — the wire rate of the stream, in Hz (normally
     ///   [`WIRE_SAMPLE_RATE`](crate::limits::WIRE_SAMPLE_RATE)).
-    /// - `tolerance_ms` — selects the buffering mode:
-    ///   - `> 0` — fixed tolerance of `tolerance_ms` milliseconds;
-    ///   - `<= 0` — auto mode: the tolerance adapts to measured jitter, plus
-    ///     `|tolerance_ms|` ms of headroom (so `0.0` means no headroom);
-    ///   - exactly `-500.0` — auto mode with automatic headroom, which grows
-    ///     when glitches persist.
+    /// - `jitter_buffer` — how long to wait for a packet; see [`JitterBuffer`].
     ///
     /// Allocates the packet ring up front (up to ~16 MiB at 8 channels), so
     /// build regulators during setup, not on the audio thread. Follow with
     /// [`with_callback_capacity`](Self::with_callback_capacity) if the audio
     /// callback is not exactly one packet long.
-    pub fn with_params(channels: usize, fpp: usize, sample_rate: u32, tolerance_ms: f64) -> Self {
+    pub fn with_params(channels: usize, fpp: usize, sample_rate: u32, jitter_buffer: JitterBuffer) -> Self {
         let samples_per_packet = fpp * channels;
 
         let packets_in_past = packets_in_past(fpp);
         let up_to_now = packets_in_past * fpp;
         let beyond_now = (packets_in_past + 1) * fpp;
 
-        let (auto_mode, auto_headroom, initial_tolerance) = if tolerance_ms <= 0.0 {
-            let headroom = if tolerance_ms == -500.0 {
-                -1.0
-            } else {
-                tolerance_ms.abs()
-            };
-            (true, headroom, fpp as f64 * AUTO_INIT_VAL_FACTOR)
-        } else {
-            (false, tolerance_ms, tolerance_ms)
+        // as the consumer will read it back
+        let jitter_buffer = JitterBuffer::from_bits(jitter_buffer.to_bits());
+        let (initial_tolerance, current_headroom) = match jitter_buffer {
+            JitterBuffer::Auto => (fpp as f64 * AUTO_INIT_VAL_FACTOR, 0.0),
+            JitterBuffer::AutoWithHeadroom { headroom_ms } => (fpp as f64 * AUTO_INIT_VAL_FACTOR, headroom_ms),
+            JitterBuffer::Fixed { tolerance_ms } => (tolerance_ms, 0.0),
         };
 
         let ramp_len = fpp.max(MAX_FPP);
@@ -1171,7 +1221,6 @@ impl Regulator {
             .map(|i| PacketSlot::new(if i < initial_slots { samples_per_packet } else { 0 }))
             .collect();
 
-        let current_headroom = if auto_headroom < 0.0 { 0.0 } else { auto_headroom };
         let shared = Shared {
             sample_rate,
             max_callback_frames: fpp,
@@ -1185,6 +1234,7 @@ impl Regulator {
             packets_rejected: AtomicU64::new(0),
             packets_received: AtomicU64::new(0),
             pub_tolerance_bits: AtomicU64::new(f64_to_bits(initial_tolerance)),
+            jitter_buffer_bits: AtomicU64::new(jitter_buffer.to_bits()),
             pub_headroom_bits: AtomicU64::new(f64_to_bits(current_headroom)),
             pub_max_latency_bits: AtomicU64::new(0),
             pub_glitches: AtomicU64::new(0),
@@ -1196,8 +1246,8 @@ impl Regulator {
             packets_in_past,
             up_to_now,
             beyond_now,
-            auto_mode,
-            auto_headroom,
+            jitter_buffer,
+            started_playing: false,
             fade_up,
             fade_down,
             burg: BurgAlgorithm::with_capacity(UP_TO_NOW_MAX.max(up_to_now), up_to_now),
@@ -1214,7 +1264,7 @@ impl Regulator {
             tolerance_ms: initial_tolerance,
             current_headroom,
             skip_auto_headroom: true,
-            auto_headroom_start_time: 6000.0,
+            auto_headroom_start_time: INITIAL_HEADROOM_WARMUP_MS,
             packet_count: 0,
             plc_packet_count: 0,
             last_glitches: 0,
@@ -1227,6 +1277,21 @@ impl Regulator {
             shared,
             consumer: UnsafeCell::new(consumer),
         }
+    }
+
+    /// Change the [`JitterBuffer`] while the stream runs. Safe to call from
+    /// any thread; the consumer takes it up in its next pull. A fixed
+    /// tolerance applies right away, and auto modes at their next tolerance
+    /// update.
+    pub fn set_jitter_buffer(&self, jitter_buffer: JitterBuffer) {
+        self.shared
+            .jitter_buffer_bits
+            .store(jitter_buffer.to_bits(), Ordering::Relaxed);
+    }
+
+    /// The [`JitterBuffer`] last asked for.
+    pub fn jitter_buffer(&self) -> JitterBuffer {
+        JitterBuffer::from_bits(self.shared.jitter_buffer_bits.load(Ordering::Relaxed))
     }
 
     /// Push a received packet into the buffer. Producer side: call from one
@@ -1617,9 +1682,10 @@ impl ConsumerState {
     }
 
     /// Whether the stream is still in its startup silence: nothing has
-    /// arrived, or the opening tolerance window has not yet elapsed.
+    /// arrived, or the opening tolerance window has not yet elapsed. Once
+    /// past it, a longer tolerance does not bring it back.
     fn in_startup(&self, last_seq_in_raw: i32, relative_now: f64) -> bool {
-        last_seq_in_raw == SEQ_NONE || relative_now < self.tolerance_ms
+        last_seq_in_raw == SEQ_NONE || (!self.started_playing && relative_now < self.tolerance_ms)
     }
 
     /// Pull one packet's worth of output (no pull-clock tick). `output` must
@@ -1633,6 +1699,7 @@ impl ConsumerState {
         if last_seq_in_raw != SEQ_NONE {
             self.observe_stream(sh);
         }
+        self.sync_jitter_buffer(sh, last_seq_in_raw != SEQ_NONE, relative_now);
 
         // Return silence during startup
         if self.in_startup(last_seq_in_raw, relative_now) {
@@ -1640,6 +1707,8 @@ impl ConsumerState {
             self.publish_stats(sh);
             return false;
         }
+
+        self.started_playing = true;
 
         // A started stream's width is fixed for the regulator's life, and the
         // Acquire above ordered its adoption.
@@ -1947,7 +2016,7 @@ impl ConsumerState {
 
     /// Update auto-adaptive tolerance.
     fn update_tolerance(&mut self, sh: &Shared, now: f64) {
-        if !self.auto_mode || now < AUTO_INIT_DURATION_MS {
+        if matches!(self.jitter_buffer, JitterBuffer::Fixed { .. }) || now < AUTO_INIT_DURATION_MS {
             return;
         }
 
@@ -1969,7 +2038,9 @@ impl ConsumerState {
 
     /// Update headroom based on glitch counts.
     fn update_headroom(&mut self, sh: &Shared, glitches: u64) {
-        if self.auto_headroom < 0.0 {
+        if let JitterBuffer::AutoWithHeadroom { headroom_ms } = self.jitter_buffer {
+            self.current_headroom = headroom_ms;
+        } else {
             // Variable headroom mode
             let glitches_allowed =
                 ((AUTO_HEADROOM_GLITCH_TOLERANCE * sh.sample_rate as f64) / self.fpp as f64)
@@ -1993,8 +2064,6 @@ impl ConsumerState {
             } else {
                 self.skip_auto_headroom = true;
             }
-        } else {
-            self.current_headroom = self.auto_headroom;
         }
 
         // Calculate new tolerance
@@ -2089,13 +2158,30 @@ impl ConsumerState {
         frames_to_ms(self.fpp, sh.sample_rate)
     }
 
-    /// The tolerance a stream opens with: a fraction of a packet in auto mode,
-    /// the configured value otherwise.
-    fn initial_tolerance_ms(&self) -> f64 {
-        if self.auto_mode {
-            self.fpp as f64 * AUTO_INIT_VAL_FACTOR
-        } else {
-            self.auto_headroom
+    /// Take up a [`JitterBuffer`] set since the last pull. `now` only counts
+    /// once the stream has `started`.
+    fn sync_jitter_buffer(&mut self, sh: &Shared, started: bool, now: f64) {
+        let wanted = JitterBuffer::from_bits(sh.jitter_buffer_bits.load(Ordering::Relaxed));
+        if wanted == self.jitter_buffer {
+            return;
+        }
+        self.jitter_buffer = wanted;
+        match wanted {
+            JitterBuffer::Auto => {
+                // start over, with a warmup like a new stream's
+                self.current_headroom = 0.0;
+                self.skip_auto_headroom = true;
+                self.auto_headroom_start_time = if started {
+                    now + AUTO_INIT_DURATION_MS
+                } else {
+                    INITIAL_HEADROOM_WARMUP_MS
+                };
+            }
+            JitterBuffer::AutoWithHeadroom { headroom_ms } => self.current_headroom = headroom_ms,
+            JitterBuffer::Fixed { tolerance_ms } => {
+                self.current_headroom = 0.0;
+                self.tolerance_ms = tolerance_ms;
+            }
         }
     }
 
@@ -2128,8 +2214,8 @@ impl ConsumerState {
         }
         self.push_stats.set_window(sample_rate, fpp);
         self.pull_stats.set_window(sample_rate, fpp);
-        if self.auto_mode {
-            self.tolerance_ms = self.initial_tolerance_ms();
+        if !matches!(self.jitter_buffer, JitterBuffer::Fixed { .. }) {
+            self.tolerance_ms = fpp as f64 * AUTO_INIT_VAL_FACTOR;
         }
         // Frames pulled at the old packet size.
         self.fifo_head = 0;
@@ -2256,6 +2342,10 @@ mod tests {
         reg.consumer.get_mut()
     }
 
+    fn sync(reg: &mut Regulator, now: f64) {
+        reg.consumer.get_mut().sync_jitter_buffer(&reg.shared, true, now);
+    }
+
     fn update_tolerance(reg: &mut Regulator, now: f64) {
         reg.consumer.get_mut().update_tolerance(&reg.shared, now);
     }
@@ -2303,7 +2393,7 @@ mod tests {
 
     #[test]
     fn test_sequence_number_wraparound() {
-        let reg = Regulator::with_params(1, 128, 48000, 50.0);
+        let reg = Regulator::with_params(1, 128, 48000, JitterBuffer::Fixed { tolerance_ms: 50.0 });
 
         // Create test samples
         let samples: Vec<f32> = (0..128).map(|i| (i as f32 * 0.01).sin()).collect();
@@ -2359,7 +2449,7 @@ mod tests {
     }
 
     fn loss_burst_wider_than_ring_resyncs_read_pointer(fpp: usize) {
-        let reg = Regulator::with_params(1, 128, 48_000, 5.0);
+        let reg = Regulator::with_params(1, 128, 48_000, JitterBuffer::Fixed { tolerance_ms: 5.0 });
         let samples = vec![0.5f32; fpp];
         let dt = reg.frames_to_ms(fpp);
         let mut out = vec![0.0f32; fpp];
@@ -2432,7 +2522,7 @@ mod tests {
     /// catch it — only a direct seq check can.
     #[test]
     fn test_stale_aliased_slot_is_not_played_as_missing_packet() {
-        let reg = Regulator::with_params(1, 32, 48_000, 10.0);
+        let reg = Regulator::with_params(1, 32, 48_000, JitterBuffer::Fixed { tolerance_ms: 10.0 });
         let last_seq = 5u16;
         let candidate_seq = last_seq.wrapping_add(1); // 6 — genuinely lost, never planted
         let stale_seq = candidate_seq.wrapping_sub(reg.shared.num_slots.load(Ordering::Relaxed) as u16); // aliases to same slot
@@ -2466,7 +2556,7 @@ mod tests {
 
     #[test]
     fn test_burg_priming_uses_plc_iterations() {
-        let mut reg = Regulator::with_params(1, 32, 48_000, 10.0);
+        let mut reg = Regulator::with_params(1, 32, 48_000, JitterBuffer::Fixed { tolerance_ms: 10.0 });
         let c = consumer(&mut reg);
         let history_packets = c.packets_in_past;
         let history: Vec<f32> = (0..c.up_to_now)
@@ -2499,7 +2589,7 @@ mod tests {
 
     #[test]
     fn test_skipped_packet_outputs_concealment_before_stashed_real_packet() {
-        let mut reg = Regulator::with_params(1, 32, 48_000, 10.0);
+        let mut reg = Regulator::with_params(1, 32, 48_000, JitterBuffer::Fixed { tolerance_ms: 10.0 });
         let fpp = reg.fpp();
         let fpp_duration_ms = reg.frames_to_ms(reg.fpp());
         let packet = vec![0.25f32; fpp];
@@ -2551,7 +2641,7 @@ mod tests {
     /// adjustments only happen once they are at least 2 packets wide.
     #[test]
     fn test_single_skipped_packet_defers_latency_adjustment() {
-        let mut reg = Regulator::with_params(1, 32, 48_000, 10.0);
+        let mut reg = Regulator::with_params(1, 32, 48_000, JitterBuffer::Fixed { tolerance_ms: 10.0 });
         let fpp_duration_ms = reg.frames_to_ms(reg.fpp());
         let stale_packet = vec![0.25f32; reg.fpp()];
         let fresh_packet = vec![0.5f32; reg.fpp()];
@@ -2595,7 +2685,7 @@ mod tests {
     /// counter by the number of skipped packets.
     #[test]
     fn test_overrun_counter_increments_when_packets_skipped() {
-        let mut reg = Regulator::with_params(1, 32, 48_000, 5.0);
+        let mut reg = Regulator::with_params(1, 32, 48_000, JitterBuffer::Fixed { tolerance_ms: 5.0 });
         let samples = vec![0.5f32; reg.fpp()];
 
         push_stored(&reg, 0, 1, &samples, 0.0);
@@ -2626,7 +2716,7 @@ mod tests {
     /// real packet arrives. The result boolean should reflect this transition.
     #[test]
     fn test_plc_engages_on_underrun_and_stops_with_real_packets() {
-        let mut reg = Regulator::with_params(1, 32, 48_000, 5.0);
+        let mut reg = Regulator::with_params(1, 32, 48_000, JitterBuffer::Fixed { tolerance_ms: 5.0 });
         let samples = vec![0.5f32; reg.fpp()];
 
         push_stored(&reg, 0, 1, &samples, 0.0);
@@ -2674,7 +2764,7 @@ mod tests {
     /// Pops drain depth monotonically until it returns to zero.
     #[test]
     fn test_depth_and_latency_reflect_buffered_packets() {
-        let reg = Regulator::with_params(2, 64, 48_000, 5.0);
+        let reg = Regulator::with_params(2, 64, 48_000, JitterBuffer::Fixed { tolerance_ms: 5.0 });
         assert_eq!(reg.depth(), 0, "depth starts at zero before first packet");
         assert_eq!(reg.latency_ms(), 0.0);
 
@@ -2738,7 +2828,7 @@ mod tests {
     /// number consistently with internal state.
     #[test]
     fn test_stats_reflect_internal_counters_and_state() {
-        let mut reg = Regulator::with_params(1, 32, 48_000, 7.5);
+        let mut reg = Regulator::with_params(1, 32, 48_000, JitterBuffer::Fixed { tolerance_ms: 7.5 });
         let samples = vec![0.0f32; reg.fpp()];
         push_stored(&reg, 42, 1, &samples, 0.0);
         push_stored(&reg, 43, 1, &samples, 2.0);
@@ -2768,7 +2858,7 @@ mod tests {
 
         // Stats on a fresh regulator: zeroed counters, default tolerance,
         // and last_seq_received clamped to 0 when uninitialized.
-        let mut fresh = Regulator::with_params(1, 32, 48_000, -1.0);
+        let mut fresh = Regulator::with_params(1, 32, 48_000, JitterBuffer::AutoWithHeadroom { headroom_ms: 1.0 });
         let fs = fresh.stats();
         assert_eq!(fs.packets_received, 0);
         assert_eq!(fs.packets_played, 0);
@@ -2784,9 +2874,9 @@ mod tests {
     /// jittery enough to demand an adjustment.
     #[test]
     fn test_auto_tolerance_unchanged_during_init_duration() {
-        let mut reg = Regulator::with_params(1, 32, 48_000, -1.0);
+        let mut reg = Regulator::with_params(1, 32, 48_000, JitterBuffer::AutoWithHeadroom { headroom_ms: 1.0 });
         let initial = consumer(&mut reg).tolerance_ms;
-        assert!(consumer(&mut reg).auto_mode);
+        assert!(matches!(consumer(&mut reg).jitter_buffer, JitterBuffer::AutoWithHeadroom { .. }));
 
         // Inject long-term stats that would normally drive a tolerance bump.
         consumer(&mut reg).push_stats.long_term_max = 100.0;
@@ -2815,7 +2905,7 @@ mod tests {
     /// `[fpp_duration_ms, AUTO_MAX_MS]`.
     #[test]
     fn test_auto_tolerance_recomputes_from_long_term_stats() {
-        let mut reg = Regulator::with_params(1, 32, 48_000, -1.0);
+        let mut reg = Regulator::with_params(1, 32, 48_000, JitterBuffer::AutoWithHeadroom { headroom_ms: 1.0 });
         let initial = consumer(&mut reg).tolerance_ms;
         let fpp_duration_ms = reg.frames_to_ms(reg.fpp());
 
@@ -2846,16 +2936,78 @@ mod tests {
         );
         assert!(after_calm >= fpp_duration_ms);
 
-        // current_headroom should track the configured (positive) auto_headroom.
-        assert!((consumer(&mut reg).current_headroom - consumer(&mut reg).auto_headroom).abs() < 1e-9);
+        // current_headroom should track the configured headroom.
+        assert_eq!(consumer(&mut reg).current_headroom, 1.0);
+    }
+
+    /// The mode can change while a stream runs, in any direction.
+    #[test]
+    fn test_jitter_buffer_can_change_while_running() {
+        let mut reg = Regulator::with_params(1, 32, 48_000, JitterBuffer::Auto);
+        consumer(&mut reg).push_stats.long_term_max = 4.0;
+        consumer(&mut reg).push_stats.long_term_std_dev = 1.0;
+        consumer(&mut reg).pull_stats.long_term_max = 2.0;
+        consumer(&mut reg).pull_stats.long_term_std_dev = 0.5;
+        update_tolerance(&mut reg, 7000.0);
+        assert_eq!(consumer(&mut reg).tolerance_ms, 5.0);
+
+        reg.set_jitter_buffer(JitterBuffer::AutoWithHeadroom { headroom_ms: 20.0 });
+        sync(&mut reg, 7100.0);
+        update_tolerance(&mut reg, 7100.0);
+        assert_eq!(consumer(&mut reg).tolerance_ms, 25.0);
+
+        // A fixed tolerance needs no update: the audio callback takes it up.
+        reg.set_jitter_buffer(JitterBuffer::Fixed { tolerance_ms: 30.0 });
+        reg.pop_at(&mut [0.0; 32], 7200.0);
+        assert_eq!(reg.stats().tolerance_ms, 30.0);
+        update_tolerance(&mut reg, 7300.0);
+        assert_eq!(consumer(&mut reg).tolerance_ms, 30.0);
+
+        // Back to variable headroom, which warms up again like a new stream.
+        reg.set_jitter_buffer(JitterBuffer::Auto);
+        sync(&mut reg, 8000.0);
+        assert_eq!(consumer(&mut reg).auto_headroom_start_time, 8000.0 + AUTO_INIT_DURATION_MS);
+        update_tolerance(&mut reg, 8100.0);
+        assert_eq!(consumer(&mut reg).current_headroom, 0.0);
+        assert_eq!(consumer(&mut reg).tolerance_ms, 5.0);
+    }
+
+    /// The opening silence happens once: a longer tolerance chosen early in a
+    /// stream that is already playing must not bring it back.
+    #[test]
+    fn test_longer_fixed_tolerance_does_not_restart_the_startup_silence() {
+        let mut reg = Regulator::with_params(1, 32, 48_000, JitterBuffer::Auto);
+        let mut output = [0.0; 32];
+        push_stored(&reg, 0, 1, &ramp_packet(0, 32, 1), 1.0);
+        push_stored(&reg, 1, 1, &ramp_packet(1, 32, 1), 2.0);
+        assert!(reg.pop_at(&mut output, 20.0), "stream is playing");
+
+        reg.set_jitter_buffer(JitterBuffer::Fixed { tolerance_ms: 100.0 });
+        push_stored(&reg, 2, 1, &ramp_packet(2, 32, 1), 21.0);
+        assert!(reg.pop_at(&mut output, 22.0), "stream is still playing");
+        assert!(output.iter().any(|&sample| sample != 0.0));
+    }
+
+    /// The JSON shape is what JavaScript passes to `setJitterBuffer`.
+    #[test]
+    fn test_jitter_buffer_javascript_shape() {
+        let cases = [
+            (JitterBuffer::Auto, r#"{"mode":"auto"}"#),
+            (JitterBuffer::AutoWithHeadroom { headroom_ms: 20.0 }, r#"{"mode":"autoWithHeadroom","headroomMs":20.0}"#),
+            (JitterBuffer::Fixed { tolerance_ms: 30.0 }, r#"{"mode":"fixed","toleranceMs":30.0}"#),
+        ];
+        for (value, json) in cases {
+            assert_eq!(serde_json::to_string(&value).unwrap(), json);
+            assert_eq!(serde_json::from_str::<JitterBuffer>(json).unwrap(), value);
+        }
     }
 
     /// Fixed (non-auto) tolerance mode must ignore the auto-tolerance machinery
     /// entirely, even when push/pull stats look noisy.
     #[test]
     fn test_fixed_tolerance_mode_does_not_auto_update() {
-        let mut reg = Regulator::with_params(1, 32, 48_000, 25.0);
-        assert!(!consumer(&mut reg).auto_mode);
+        let mut reg = Regulator::with_params(1, 32, 48_000, JitterBuffer::Fixed { tolerance_ms: 25.0 });
+        assert!(matches!(consumer(&mut reg).jitter_buffer, JitterBuffer::Fixed { .. }));
         assert_eq!(consumer(&mut reg).tolerance_ms, 25.0);
 
         consumer(&mut reg).push_stats.long_term_max = 200.0;
@@ -2996,7 +3148,7 @@ mod tests {
     /// from that depth for a known packet format.
     #[test]
     fn test_depth_and_latency_handle_u16_wraparound() {
-        let reg = Regulator::with_params(1, 128, 48_000, 5.0);
+        let reg = Regulator::with_params(1, 128, 48_000, JitterBuffer::Fixed { tolerance_ms: 5.0 });
 
         // Write pointer wrapped around (now 2); read pointer near the top.
         let read: u16 = u16::MAX - 1; // 65534
@@ -3023,12 +3175,12 @@ mod tests {
     /// from `fpp * AUTO_INIT_VAL_FACTOR`.
     #[test]
     fn test_config_getters_reflect_constructed_values() {
-        let fixed = Regulator::with_params(2, 256, 44_100, 18.0);
+        let fixed = Regulator::with_params(2, 256, 44_100, JitterBuffer::Fixed { tolerance_ms: 18.0 });
         assert_eq!(fixed.channels(), 2);
         assert_eq!(fixed.fpp(), 256);
         assert_eq!(fixed.tolerance_ms(), 18.0);
 
-        let auto = Regulator::with_params(1, 64, 48_000, -1.0);
+        let auto = Regulator::with_params(1, 64, 48_000, JitterBuffer::AutoWithHeadroom { headroom_ms: 1.0 });
         assert_eq!(auto.channels(), 1);
         assert_eq!(auto.fpp(), 64);
         assert_eq!(auto.tolerance_ms(), 64.0 * AUTO_INIT_VAL_FACTOR);
@@ -3042,7 +3194,7 @@ mod tests {
     /// scramble channels.
     #[test]
     fn test_first_packet_adopts_peer_channel_count_and_plays_back_at_that_stride() {
-        let reg = Regulator::with_params(2, 32, 48_000, 5.0);
+        let reg = Regulator::with_params(2, 32, 48_000, JitterBuffer::Fixed { tolerance_ms: 5.0 });
         let original_fpp = reg.fpp();
         let original_tolerance = reg.tolerance_ms();
 
@@ -3075,7 +3227,7 @@ mod tests {
     /// read side then hands to the output.
     #[test]
     fn test_push_rejects_packets_that_are_not_exactly_one_packet_long() {
-        let mut reg = Regulator::with_params(2, 64, 48_000, 5.0);
+        let mut reg = Regulator::with_params(2, 64, 48_000, JitterBuffer::Fixed { tolerance_ms: 5.0 });
         let good = vec![0.5f32; reg.fpp() * reg.channels()];
         assert_eq!(reg.push_at(10, 2, reg.fpp(), &good, 0.0), PushOutcome::Stored);
         assert_eq!(reg.shared.last_seq_in.load(Ordering::Acquire), 10);
@@ -3154,7 +3306,7 @@ mod tests {
     /// a valid 2-channel packet just because the sample count happens to match.
     #[test]
     fn test_push_channel_count_is_explicit_not_inferred_from_sample_count() {
-        let reg = Regulator::with_params(2, 128, 48_000, 5.0);
+        let reg = Regulator::with_params(2, 128, 48_000, JitterBuffer::Fixed { tolerance_ms: 5.0 });
         let first = vec![0.1f32; 256]; // 2ch * 128fpp
         assert_eq!(reg.push_at(0, 2, 128, &first, 0.0), PushOutcome::Stored);
 
@@ -3174,7 +3326,7 @@ mod tests {
     /// payload under the SPSC protocol.
     #[test]
     fn test_straggler_publishes_slot_without_advancing_write_pointer() {
-        let reg = Regulator::with_params(1, 32, 48_000, 5.0);
+        let reg = Regulator::with_params(1, 32, 48_000, JitterBuffer::Fixed { tolerance_ms: 5.0 });
         let samples_a = vec![0.25f32; 32];
         let samples_b = vec![0.75f32; 32];
         push_stored(&reg, 10, 1, &samples_a, 100.0);
@@ -3233,7 +3385,7 @@ mod tests {
         const LEN: usize = 16;
         let packets: u16 = 20_000;
         // Through a `Regulator`, which is what carries the `Sync` assertion.
-        let reg = &Regulator::with_params(1, LEN, 48_000, 5.0);
+        let reg = &Regulator::with_params(1, LEN, 48_000, JitterBuffer::Fixed { tolerance_ms: 5.0 });
         let done = &AtomicI32::new(0);
         std::thread::scope(|scope| {
             scope.spawn(move || {
@@ -3274,7 +3426,7 @@ mod tests {
     #[test]
     #[cfg_attr(not(miri), ignore = "only meaningful under Miri: npm run test:miri")]
     fn test_concurrent_push_pop_and_stats_do_not_alias() {
-        let reg = Regulator::with_params(2, 32, 48_000, 1.0);
+        let reg = Regulator::with_params(2, 32, 48_000, JitterBuffer::Fixed { tolerance_ms: 1.0 });
         let fpp = reg.fpp();
         let packet = vec![0.5f32; fpp]; // mono: adoption runs concurrently with pop
         std::thread::scope(|scope| {
@@ -3313,7 +3465,7 @@ mod tests {
         for fpp in [MIN_FPP, 64, 128, 256, MAX_FPP] {
             for channels in [1usize, 2, MAX_CHANNELS] {
                 let ctx = format!("fpp={fpp} ch={channels}");
-                let mut reg = Regulator::with_params(2, 128, 48_000, 5.0);
+                let mut reg = Regulator::with_params(2, 128, 48_000, JitterBuffer::Fixed { tolerance_ms: 5.0 });
                 let packets: Vec<Vec<f32>> = (0..3).map(|seq| ramp_packet(seq, fpp, channels)).collect();
                 push_stored(&reg, 0, channels, &packets[0], 0.0);
                 assert_eq!(reg.fpp(), fpp, "{ctx}");
@@ -3347,7 +3499,7 @@ mod tests {
     /// adopt afterwards.
     #[test]
     fn test_first_packet_fpp_outside_range_is_refused() {
-        let reg = Regulator::with_params(1, 128, 48_000, 5.0);
+        let reg = Regulator::with_params(1, 128, 48_000, JitterBuffer::Fixed { tolerance_ms: 5.0 });
         for (i, fpp) in [0, MIN_FPP - 1, MAX_FPP + 1].into_iter().enumerate() {
             assert_eq!(
                 reg.push_at(0, 1, fpp, &vec![0.5; fpp], 0.0),
@@ -3392,7 +3544,7 @@ mod tests {
     #[test]
     fn test_sequence_wraparound_at_an_adopted_ring_depth() {
         const FPP: usize = 64;
-        let reg = Regulator::with_params(1, 128, 48_000, 5.0);
+        let reg = Regulator::with_params(1, 128, 48_000, JitterBuffer::Fixed { tolerance_ms: 5.0 });
         let first = u16::MAX - 2;
         let packets: Vec<Vec<f32>> = (0..6).map(|i| ramp_packet(i, FPP, 1)).collect();
         let mut out = vec![0.0f32; FPP];
@@ -3419,7 +3571,7 @@ mod tests {
     fn test_loss_burst_at_adopted_fpp_conceals_like_a_regulator_built_for_it() {
         let concealed = |built_fpp: usize, fpp: usize| -> Vec<f32> {
             let tone = |n: usize| (n as f32 * 0.07).sin() * 0.5;
-            let reg = Regulator::with_params(1, built_fpp, 48_000, 5.0);
+            let reg = Regulator::with_params(1, built_fpp, 48_000, JitterBuffer::Fixed { tolerance_ms: 5.0 });
             // Enough real packets to prime the predictor at any history length.
             let played = 3 * packets_in_past(fpp) + 4;
             let mut out = vec![0.0f32; fpp];
@@ -3467,9 +3619,9 @@ mod tests {
         frames: usize,
         channels: usize,
         callbacks: usize,
-        tolerance_ms: f64,
+        jitter_buffer: JitterBuffer,
     ) -> CallbackRun {
-        let reg = Regulator::with_params(channels, built_fpp, CALLBACK_RUN_RATE, tolerance_ms).with_callback_capacity(frames);
+        let reg = Regulator::with_params(channels, built_fpp, CALLBACK_RUN_RATE, jitter_buffer).with_callback_capacity(frames);
         let mut served = Vec::new();
         let mut settled = (0, 0);
         let mut out = vec![0.0f32; frames * MAX_CHANNELS];
@@ -3518,7 +3670,7 @@ mod tests {
           for built_fpp in [fpp, 128] {
             for channels in [1usize, 2, 5] {
                 let ctx = format!("built={built_fpp} fpp={fpp} frames={frames} ch={channels}");
-                let run = run_callbacks(built_fpp, fpp, frames, channels, 400, 5.0);
+                let run = run_callbacks(built_fpp, fpp, frames, channels, 400, JitterBuffer::Fixed { tolerance_ms: 5.0 });
                 let total = run.served.len() / channels;
                 let start_frame = (run.served[0] as usize - 1) / 16;
                 for i in 0..total {
@@ -3549,7 +3701,7 @@ mod tests {
     fn pull_clock_ticks_once_per_callback_at_the_callback_interval() {
         for &(fpp, frames) in &[(32, 128), (64, 128), (128, 128), (256, 128), (128, 64), (512, 128), (256, 64), (128, 100)] {
             // Past AUTO_INIT_DURATION_MS and the headroom warmup.
-            let mut run = run_callbacks(fpp, fpp, frames, 2, callbacks_for_ms(12_000.0, frames), -1.0);
+            let mut run = run_callbacks(fpp, fpp, frames, 2, callbacks_for_ms(12_000.0, frames), JitterBuffer::AutoWithHeadroom { headroom_ms: 1.0 });
             let cb_period = run.reg.frames_to_ms(frames);
             let packet_period = run.reg.frames_to_ms(fpp);
             let pull = &consumer(&mut run.reg).pull_stats;
@@ -3575,7 +3727,7 @@ mod tests {
     fn latency_includes_pulled_unplayed_frames() {
         const FPP: usize = 256;
         const FRAMES: usize = 128;
-        let run = run_callbacks(FPP, FPP, FRAMES, 1, 100, 5.0);
+        let run = run_callbacks(FPP, FPP, FRAMES, 1, 100, JitterBuffer::Fixed { tolerance_ms: 5.0 });
         let reg = &run.reg;
         // A packet is twice the callback, so every other callback leaves one
         // callback's worth of the packet queued. Find that callback.
@@ -3604,7 +3756,7 @@ mod tests {
         for &(fpp, frames) in &[(512usize, 100usize), (512, 128), (256, 128), (128, 100)] {
             // Frames from the peer's first packet to the first real sample.
             let first_real_frame = |prestart: usize| {
-                let reg = Regulator::with_params(2, fpp, CALLBACK_RUN_RATE, 5.0).with_callback_capacity(frames);
+                let reg = Regulator::with_params(2, fpp, CALLBACK_RUN_RATE, JitterBuffer::Fixed { tolerance_ms: 5.0 }).with_callback_capacity(frames);
                 let mut out = vec![0.0f32; frames * MAX_CHANNELS];
                 let mut now = 21.0;
                 for _ in 0..prestart {

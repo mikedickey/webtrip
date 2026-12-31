@@ -1,6 +1,6 @@
 //! Studio (server) models
 
-use super::{BroadcastVisibility, BufferStrategy, Period, QueueBuffer, ResourceStatus, ServerConfig};
+use super::{BroadcastVisibility, BufferStrategy, Period, ResourceStatus, ServerConfig};
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "wasm")]
 use tsify_next::Tsify;
@@ -17,9 +17,24 @@ pub struct AudioProperties {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub period: Option<Period>,
 
-    /// Jitter buffer size
+    /// The `queueBuffer` setting of a studio or device. A larger value absorbs
+    /// more jitter from unstable connections at the cost of added latency.
+    ///
+    /// What the number means depends on who reads it. It copies JackTrip's `-q`
+    /// option, which changes meaning with other settings:
+    ///
+    /// | Reader | `0` | `N` |
+    /// |---|---|---|
+    /// | Studios, and the clients that connect to them | automatic | automatic, plus `N` ms of headroom |
+    /// | Devices with [`BufferStrategy::Broadcast`](super::BufferStrategy::Broadcast) (3) | automatic, plus 3 ms of headroom | a fixed tolerance of `N` ms |
+    /// | Devices with other strategies | automatic | a fixed queue of `N` packets |
+    ///
+    /// For a session in a studio, `webtrip::web::JitterBuffer::Auto` matches `0`
+    /// and `AutoWithHeadroom` matches any other value.
+    ///
+    /// The API stores 0 to 100.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub queue_buffer: Option<QueueBuffer>,
+    pub queue_buffer: Option<u32>,
 
     /// Buffer strategy
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -337,6 +352,16 @@ mod tests {
     use super::*;
     use super::super::test_utils::roundtrip;
 
+    /// The API takes any queue buffer, and studios in use have values outside
+    /// the list its spec gives. One must not fail a whole response.
+    #[test]
+    fn queue_buffer_accepts_any_value_the_api_stores() {
+        for value in [0, 1, 4, 72, 100] {
+            let audio: AudioProperties = serde_json::from_str(&format!(r#"{{"queueBuffer":{value}}}"#)).unwrap();
+            assert_eq!(serde_json::to_string(&audio).unwrap(), format!(r#"{{"queueBuffer":{value}}}"#));
+        }
+    }
+
     #[test]
     fn server_fixture_known_good() {
         // Fixture modeled after the spec `Server` schema. Note the `bannerURL`
@@ -382,7 +407,7 @@ mod tests {
         assert_eq!(s.config.public, Some(true));
         // ServerAgentConfig fields (flattened).
         assert_eq!(s.agent.audio.period, Some(Period::P128));
-        assert_eq!(s.agent.audio.queue_buffer, Some(QueueBuffer::Q4));
+        assert_eq!(s.agent.audio.queue_buffer, Some(4));
         assert_eq!(s.agent.audio.buffer_strategy, Some(BufferStrategy::Standard));
         assert_eq!(s.agent.broadcast, Some(BroadcastVisibility::Unlisted));
         assert_eq!(s.agent.max_musicians, Some(5));

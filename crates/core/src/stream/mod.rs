@@ -8,5 +8,5 @@ pub mod regulator;
 pub mod ring_buffer;
 pub mod shared_ptr;
 
-pub use regulator::{Regulator, RegulatorStats};
+pub use regulator::{JitterBuffer, Regulator, RegulatorStats};
 pub use ring_buffer::RingBuffer;

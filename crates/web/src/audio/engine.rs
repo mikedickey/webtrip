@@ -873,6 +873,8 @@ pub(crate) async fn route_output_sink(ctx_obj: &JsValue, device_id: Option<Strin
 // `getUserMedia`, worklet wiring) are browser glue, left to the WASM tests.
 #[cfg(test)]
 mod tests {
+    #[cfg(target_arch = "wasm32")]
+    use webtrip_core::stream::regulator::JitterBuffer;
     use super::*;
 
     /// Every combination of the three processing toggles, as
@@ -1192,7 +1194,7 @@ mod tests {
         // context runs at.
         let ring = SharedPtr::from_static(Box::leak(Box::new(RingBuffer::new())));
         let regulator = SharedPtr::from_static(Box::leak(Box::new(
-            Regulator::with_params(1, 64, 44_100, 5.0)
+            Regulator::with_params(1, 64, 44_100, JitterBuffer::Fixed { tolerance_ms: 5.0 })
                 .with_callback_capacity(webtrip_core::limits::MAX_WIRE_FRAMES_PER_CALLBACK),
         )));
         let result = engine.attach_network(ring, regulator);

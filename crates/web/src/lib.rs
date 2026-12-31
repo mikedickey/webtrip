@@ -32,7 +32,7 @@ pub use audio::{DeviceInfo, AudioEngine};
 #[doc(no_inline)]
 pub use webtrip_core::audio::{AudioParams, AudioParamsHandle, AudioProcessor};
 #[doc(no_inline)]
-pub use webtrip_core::stream::{RingBuffer, Regulator, RegulatorStats};
+pub use webtrip_core::stream::{JitterBuffer, RingBuffer, Regulator, RegulatorStats};
 #[doc(no_inline)]
 pub use webtrip_core::network::{
     // Protocol types

@@ -127,6 +127,10 @@ audio. `connect()` / `disconnect()` do both. The full contract of each call
 Other useful entry points:
 
 - `getAudioDevices()` lists input and output devices.
+- `session.setJitterBuffer(...)` sets how long to wait for late packets, at any
+  time: `{ mode: "auto" }` (default), `{ mode: "autoWithHeadroom", headroomMs: 20 }`
+  or `{ mode: "fixed", toleranceMs: 30 }`. For a Virtual Studio's `queueBuffer`,
+  use `auto` for `0` and `autoWithHeadroom` otherwise.
 - `session.setTransportType(...)` chooses WebRTC data channels or WebTransport;
   `WebTripSession.isWebTransportAvailable()` reports whether the browser supports
   the latter.

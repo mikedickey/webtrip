@@ -1865,7 +1865,7 @@ dependencies = [
 
 [[package]]
 name = "webtrip"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "webtrip-api",
  "webtrip-core",
@@ -1874,7 +1874,7 @@ dependencies = [
 
 [[package]]
 name = "webtrip-api"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "mockito",
  "reqwest",
@@ -1890,17 +1890,19 @@ dependencies = [
 
 [[package]]
 name = "webtrip-core"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "log",
  "rubato",
+ "serde",
  "serde_json",
+ "tsify-next",
  "wasm-bindgen",
 ]
 
 [[package]]
 name = "webtrip-web"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "console_error_panic_hook",
  "js-sys",

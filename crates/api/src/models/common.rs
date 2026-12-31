@@ -38,60 +38,8 @@ pub enum Period {
     P2048 = 2048,
 }
 
-/// Network jitter-buffer size, in packets. Wire value = packet count.
-///
-/// A larger queue absorbs more jitter from unstable connections at the cost of
-/// added latency.
-#[cfg_attr(feature = "wasm", derive(Tsify))]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize_repr, Deserialize_repr)]
-#[cfg_attr(feature = "wasm", tsify(into_wasm_abi, from_wasm_abi))]
-#[repr(u8)]
-pub enum QueueBuffer {
-    /// `0`: no fixed queue size (the API does not define a packet count for it)
-    Q0 = 0,
-    /// 2 packets (`2`)
-    Q2 = 2,
-    /// 3 packets (`3`)
-    Q3 = 3,
-    /// 4 packets (`4`)
-    #[default]
-    Q4 = 4,
-    /// 5 packets (`5`)
-    Q5 = 5,
-    /// 6 packets (`6`)
-    Q6 = 6,
-    /// 7 packets (`7`)
-    Q7 = 7,
-    /// 8 packets (`8`)
-    Q8 = 8,
-    /// 10 packets (`10`)
-    Q10 = 10,
-    /// 12 packets (`12`)
-    Q12 = 12,
-    /// 14 packets (`14`)
-    Q14 = 14,
-    /// 16 packets (`16`)
-    Q16 = 16,
-    /// 18 packets (`18`)
-    Q18 = 18,
-    /// 20 packets (`20`)
-    Q20 = 20,
-    /// 22 packets (`22`)
-    Q22 = 22,
-    /// 24 packets (`24`)
-    Q24 = 24,
-    /// 26 packets (`26`)
-    Q26 = 26,
-    /// 28 packets (`28`)
-    Q28 = 28,
-    /// 30 packets (`30`)
-    Q30 = 30,
-    /// 32 packets (`32`)
-    Q32 = 32,
-}
-
 /// Network jitter-buffer strategy, passed through to JackTrip's
-/// `--bufstrategy` option.
+/// `--bufstrategy` option. Studios ignore it and always use 3.
 #[cfg_attr(feature = "wasm", derive(Tsify))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize_repr, Deserialize_repr)]
 #[cfg_attr(feature = "wasm", tsify(into_wasm_abi, from_wasm_abi))]
@@ -331,13 +279,12 @@ mod tests {
     #[test]
     fn integer_enums_serialize_as_their_wire_values() {
         // Pins the serde_repr integers the API uses for these enums.
-        let cases: [(String, &str); 9] = [
+        let cases: [(String, &str); 8] = [
             (serde_json::to_string(&BroadcastVisibility::Offline).unwrap(), "0"),
             (serde_json::to_string(&BroadcastVisibility::Public).unwrap(), "1"),
             (serde_json::to_string(&BroadcastVisibility::Unlisted).unwrap(), "2"),
             (serde_json::to_string(&BroadcastVisibility::PrivateRecording).unwrap(), "3"),
             (serde_json::to_string(&BroadcastVisibility::StemRecording).unwrap(), "4"),
-            (serde_json::to_string(&QueueBuffer::Q0).unwrap(), "0"),
             (serde_json::to_string(&Period::P2048).unwrap(), "2048"),
             (serde_json::to_string(&Quality::Lossless).unwrap(), "2"),
             (serde_json::to_string(&SampleRate::Rate44100).unwrap(), "44100"),

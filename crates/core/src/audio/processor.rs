@@ -817,15 +817,15 @@ mod tests {
     /// at construction, not discovered as silence.
     #[test]
     fn test_with_network_rejects_mismatched_regulator() {
-        use crate::stream::regulator::Regulator;
+        use crate::stream::regulator::{JitterBuffer, Regulator};
         let params: &'static AudioParams = Box::leak(Box::new(AudioParams::default()));
         // Default capacity is one packet (64 frames); callbacks are 128.
-        let reg = Box::leak(Box::new(Regulator::with_params(1, 64, 48_000, 5.0)));
+        let reg = Box::leak(Box::new(Regulator::with_params(1, 64, 48_000, JitterBuffer::Fixed { tolerance_ms: 5.0 })));
         let result = matched_rate_processor(params, SharedPtr::null(), SharedPtr::from_static(reg), RENDER_QUANTUM_FRAMES);
         assert!(matches!(result, Err(MixError::RegulatorCapacity { capacity: 64, .. })));
 
         // Capacity is fine but the regulator runs at a rate other than the wire's.
-        let reg = Box::leak(Box::new(Regulator::with_params(1, 64, 44_100, 5.0).with_callback_capacity(RENDER_QUANTUM_FRAMES)));
+        let reg = Box::leak(Box::new(Regulator::with_params(1, 64, 44_100, JitterBuffer::Fixed { tolerance_ms: 5.0 }).with_callback_capacity(RENDER_QUANTUM_FRAMES)));
         let result = matched_rate_processor(params, SharedPtr::null(), SharedPtr::from_static(reg), RENDER_QUANTUM_FRAMES);
         assert!(matches!(result, Err(MixError::RegulatorRate { regulator_rate: 44_100, .. })));
     }
@@ -835,9 +835,9 @@ mod tests {
     /// the regulator asserts (a sub-minimum rate would trip the capacity one).
     #[test]
     fn test_with_network_returns_err_for_unsupported_device_rate() {
-        use crate::stream::regulator::Regulator;
+        use crate::stream::regulator::{JitterBuffer, Regulator};
         let params: &'static AudioParams = Box::leak(Box::new(AudioParams::default()));
-        let reg = Box::leak(Box::new(Regulator::with_params(1, 64, WIRE_SAMPLE_RATE, 5.0)));
+        let reg = Box::leak(Box::new(Regulator::with_params(1, 64, WIRE_SAMPLE_RATE, JitterBuffer::Fixed { tolerance_ms: 5.0 })));
         for device_rate in [0, MIN_DEVICE_SAMPLE_RATE - 1, MAX_DEVICE_SAMPLE_RATE + 1] {
             let result = AudioProcessor::with_network(params, SharedPtr::null(), SharedPtr::from_static(reg), RENDER_QUANTUM_FRAMES, device_rate, WIRE_SAMPLE_RATE);
             assert!(matches!(result, Err(MixError::UnsupportedRates { .. })), "device rate {device_rate}");
@@ -851,13 +851,13 @@ mod tests {
     /// in its own tests.
     #[test]
     fn test_process_plays_peer_stream_to_output() {
-        use crate::stream::regulator::{test_support::*, Regulator};
+        use crate::stream::regulator::{JitterBuffer, test_support::*, Regulator};
         const FPP: usize = 256;
         const FRAMES: usize = 128;
         const LEVEL: f32 = 0.5;
 
         let params: &'static AudioParams = Box::leak(Box::new(AudioParams::default()));
-        let reg = Box::leak(Box::new(Regulator::with_params(1, FPP, 48_000, 5.0).with_callback_capacity(FRAMES)));
+        let reg = Box::leak(Box::new(Regulator::with_params(1, FPP, 48_000, JitterBuffer::Fixed { tolerance_ms: 5.0 }).with_callback_capacity(FRAMES)));
         let mut processor = matched_rate_processor(params, SharedPtr::null(), SharedPtr::from_static(reg), FRAMES).expect("matched rates build");
         let input = vec![0.0f32; FRAMES];
         let mut output = vec![0.0f32; FRAMES];
@@ -880,7 +880,7 @@ mod tests {
     #[test]
     fn test_process_plays_peer_at_device_rate() {
         use crate::audio::dsp::test_signals::{measured_hz, tones};
-        use crate::stream::regulator::{test_support::*, Regulator};
+        use crate::stream::regulator::{JitterBuffer, test_support::*, Regulator};
         const DEVICE_RATE: u32 = 96_000;
         const TONE: f32 = 1000.0;
         // One packet per callback: 64 wire frames span one 128-frame callback.
@@ -888,7 +888,7 @@ mod tests {
 
         let params: &'static AudioParams = Box::leak(Box::new(AudioParams::default()));
         let reg = Box::leak(Box::new(
-            Regulator::with_params(1, FPP, WIRE_SAMPLE_RATE, 5.0)
+            Regulator::with_params(1, FPP, WIRE_SAMPLE_RATE, JitterBuffer::Fixed { tolerance_ms: 5.0 })
                 .with_callback_capacity(wire_frames_per_callback(RENDER_QUANTUM_FRAMES, DEVICE_RATE, WIRE_SAMPLE_RATE)),
         ));
         let mut processor = AudioProcessor::with_network(
