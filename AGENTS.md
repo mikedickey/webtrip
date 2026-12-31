@@ -90,13 +90,16 @@ code. The rules:
 - **Samples are `f32`, full scale ±1.0**, in every buffer, API and anything
   stored. The only conversions are inside the wire codec (JackTrip integer PCM
   at 8/16/24 bits) and audio file readers/writers.
-- **An amplitude setting (gain, volume, monitor, any level) is one `f32`
+- **An amplitude setting (gain, volume, any level) is one `f32`
   linear multiplier.** 0.0 gives exact silence and 1.0 is bit-for-bit
   transparent. Values must be finite and ≥ 0, clamped to the control's
   maximum. Input mute is a separate atomic bool (`setInputMuted` /
   `getInputMuted`): while muted, meters still read the post-gain capture and
   the engine sends silent frames so the hub connection stays intact. Do not
   fake mute by writing 0.0 into input gain.
+- **The monitor mix is a balance, not an amplitude**: one `f32` from 0.0 (all
+  remote, the default) to 1.0 (all local), on an equal-power curve. People see
+  a remote / local split, not dB.
 - **Never use integers for amplitude.** That rules out percent, ×1000 and
   dB×100. Share the value with the audio thread as `f32` bits in an
   `AtomicU32`.
