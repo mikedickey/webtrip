@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   getDemoEngine,
   isIOS,
@@ -64,50 +64,76 @@ const RECEIVE_CHANNELS = 2;
 // Playback is stereo unless the output device has only one channel.
 const outputChannelsFor = (deviceChannels: number) => (deviceChannels >= 2 ? 2 : 1);
 
+// Everything that is fixed when audio starts, so changing any of it while
+// connected restarts audio.
+type AudioSettings = Pick<
+  Settings,
+  "inputDeviceId" | "outputDeviceId" | "agc" | "echo" | "noise" | "captureMode"
+>;
+
+const sameAudioSettings = (a: AudioSettings, b: AudioSettings) =>
+  a.inputDeviceId === b.inputDeviceId &&
+  a.outputDeviceId === b.outputDeviceId &&
+  a.agc === b.agc &&
+  a.echo === b.echo &&
+  a.noise === b.noise &&
+  a.captureMode === b.captureMode;
+
+// Disconnect and release the mic. An audio restart takes the audio out of
+// connect()'s hands, so disconnect() alone would leave it running.
+async function hangUp(session: DemoEngine["session"]) {
+  await Promise.all([session.disconnect(), session.stopAudio()]);
+}
+
+// Our own disconnect cancelling a connect or audio start in progress.
+const isAbort = (error: unknown) => error instanceof Error && error.name === "AbortError";
+
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-// The channel count of a selected device, probed before connecting and again
-// whenever the id or probe nonce changes. undefined means "not yet known" (a
-// probe is in flight), null that the browser reports no count. A failed probe
-// assumes 2: capture and playback clamp to
-// what the device really grants, so this never over-requests.
+// The channel count of a selected device, probed whenever the id or probe
+// nonce changes. undefined means "not yet known" (a probe is in flight), null
+// that the browser reports no count. A failed probe assumes 2: capture and
+// playback clamp to what the device really grants, so this never over-requests.
 //
-// Probing is skipped while `locked`: counts are only applied at the next
-// connect, and the input probe's getUserMedia on a device that is already
-// capturing may disturb the live track. A probe skipped or cancelled while
-// locked runs on unlock; one already completed for this id and nonce does not
-// repeat.
+// Nothing is probed on its own while `locked`: the input probe's getUserMedia
+// on a device that is already capturing may disturb the live track. An audio
+// restart calls the returned `probeNow` instead, once it has stopped capture;
+// otherwise the probe runs on unlock. A device already probed at this nonce is
+// not probed again.
 function useDeviceChannels<T extends number | undefined>(
   probe: ((deviceId?: string) => Promise<T>) | undefined,
   deviceId: string,
   probeNonce: number,
   locked: boolean,
   kind: "input" | "output",
-): number | null | undefined {
+): [channels: number | null | undefined, probeNow: (deviceId: string) => Promise<number | null>] {
   const [channels, setChannels] = useState<number | null | undefined>(undefined);
-  const probedKey = useRef<string | null>(null);
-  useEffect(() => {
-    const key = `${deviceId}\n${probeNonce}`;
-    if (!probe || locked || probedKey.current === key) return;
-    let cancelled = false;
-    setChannels(undefined);
-    probe(deviceId || undefined)
-      .catch((error: unknown) => {
-        console.warn(`Failed to probe ${kind} device channels:`, error);
-        return 2;
-      })
-      .then((count) => {
-        if (cancelled) return;
-        probedKey.current = key;
-        setChannels(count ?? null);
+  const latest = useRef<{ key: string; count: Promise<number | null> } | null>(null);
+  const probeNow = useCallback(
+    (id: string) => {
+      const key = `${id}\n${probeNonce}`;
+      if (latest.current?.key === key) return latest.current.count;
+      setChannels(undefined);
+      const count = (probe ? probe(id || undefined) : Promise.resolve(2))
+        .catch((error: unknown) => {
+          console.warn(`Failed to probe ${kind} device channels:`, error);
+          return 2;
+        })
+        .then((n) => n ?? null);
+      latest.current = { key, count };
+      void count.then((n) => {
+        if (latest.current?.key === key) setChannels(n);
       });
-    return () => {
-      cancelled = true;
-    };
-  }, [probe, deviceId, probeNonce, locked, kind]);
-  return channels;
+      return count;
+    },
+    [probe, probeNonce, kind],
+  );
+  useEffect(() => {
+    if (probe && !locked) void probeNow(deviceId);
+  }, [probe, probeNow, deviceId, locked]);
+  return [channels, probeNow];
 }
 
 function ToggleButton({
@@ -179,6 +205,15 @@ export default function Demo() {
   // run it. The session dials once either way, but the second call's
   // "already in progress" rejection would show as an error on a live connect.
   const connectingRef = useRef(false);
+  const mountedRef = useRef(false);
+  // The audio settings last applied to the session, whether or not audio then
+  // started: a failed start is retried only once a setting changes.
+  const appliedAudioRef = useRef<AudioSettings | null>(null);
+  const wantedAudioRef = useRef<AudioSettings | null>(null);
+  const syncingAudioRef = useRef(false);
+  // False while audio is stopped under a live connection, when the meters
+  // would otherwise freeze at their last reading.
+  const [audioRunning, setAudioRunning] = useState(false);
 
   // Puts every persisted setting into the UI and pushes the levels to the
   // engine, whose shared params otherwise keep whatever a previous mount set.
@@ -224,6 +259,7 @@ export default function Demo() {
 
   useEffect(() => {
     let cancelled = false;
+    mountedRef.current = true;
     (async () => {
       let eng: DemoEngine;
       try {
@@ -258,7 +294,8 @@ export default function Demo() {
     })().catch(console.error);
     return () => {
       cancelled = true;
-      void engineRef.current?.session.disconnect();
+      mountedRef.current = false;
+      if (engineRef.current) void hangUp(engineRef.current.session);
     };
   }, [loadAttempt]);
 
@@ -289,19 +326,21 @@ export default function Demo() {
 
   const connected = sessionState === "connected";
   const connecting = sessionState === "connecting";
-  // Connection and device settings are applied at connect time, while the
-  // session is idle, so they are locked from the moment a connect starts
-  // until the session is back to idle.
+  // Connection settings are applied at connect time, while the session is
+  // idle, so they are locked from the moment a connect starts until the
+  // session is back to idle.
   const configLocked = busy || sessionState !== "idle";
+  // Audio settings can also change while connected: see syncAudio.
+  const audioLocked = busy || (sessionState !== "idle" && !connected);
 
-  const inputDeviceChannels = useDeviceChannels(
+  const [inputDeviceChannels, probeInput] = useDeviceChannels(
     engine?.m.getInputDeviceChannels,
     inputDeviceId,
     probeNonce,
     configLocked,
     "input",
   );
-  const outputDeviceChannels = useDeviceChannels(
+  const [outputDeviceChannels, probeOutput] = useDeviceChannels(
     engine?.m.getOutputDeviceChannels,
     outputDeviceId,
     probeNonce,
@@ -335,57 +374,56 @@ export default function Demo() {
     const session = engineRef.current?.session;
     if (sessionState !== "error" || !session) return;
     setConnectError("Connection lost.");
-    void session.disconnect();
+    void hangUp(session);
   }, [sessionState]);
 
-  const handleConnect = async () => {
-    if (!engine || inputDeviceChannels === undefined || outputDeviceChannels == null) {
-      return;
-    }
-    const host = serverHost.trim();
-    if (!host) {
-      setConnectError("Please enter a server host.");
-      return;
-    }
-    const port = parseInt(serverPort, 10) || 4464;
-    const mode = CAPTURE_MODES[effectiveCaptureMode(inputDeviceChannels, captureMode)];
-    if (connectingRef.current) return;
+  // On iOS Safari, AudioContext.resume() requires a user gesture and may not
+  // have resolved yet. If the context is still suspended, show a one-time tap
+  // banner so the user can unlock audio output without having to reconnect.
+  const promptIfSuspended = (session: DemoEngine["session"]) => {
+    if (isIOS() && session.isAudioSuspended()) setShowIosPrompt(true);
+  };
 
+  // Connect with `audio`, reporting any failure in the UI.
+  const dial = async (
+    { session }: DemoEngine,
+    audio: AudioSettings,
+    inputChannels: InputChannels,
+    outputChannels: number,
+  ) => {
+    const mode = CAPTURE_MODES[effectiveCaptureMode(inputChannels, audio.captureMode)];
     connectingRef.current = true;
     setConnectError(null);
     setBusy(true);
     try {
-      // Apply the channel configuration now: Connect is only enabled while
-      // the session is idle, the one state the setters take effect in.
+      // The device counts can only be set once audio has stopped, and a
+      // disconnect may still be stopping it.
+      await session.stopAudio();
+      // Apply the channel configuration now, while the session is idle.
       // Applying it at connect time also means a remount never has to re-sync
       // the singleton session.
-      engine.session.setReceiveChannels(RECEIVE_CHANNELS);
-      engine.session.setOutputChannels(outputChannelsFor(outputDeviceChannels));
-      engine.session.setInputChannels(mode.inputChannels);
-      engine.session.setSendChannels(mode.sendChannels);
+      session.setReceiveChannels(RECEIVE_CHANNELS);
+      session.setOutputChannels(outputChannelsFor(outputChannels));
+      session.setInputChannels(mode.inputChannels);
+      session.setSendChannels(mode.sendChannels);
       // Store the sink before connecting so start_capture routes playback to
       // it during engine bring-up, instead of starting on the default output.
-      await engine.session.setOutputDevice(outputDeviceId || undefined);
-      await engine.session.connect(
-        host,
-        port,
-        inputDeviceId || undefined,
-        agc,
-        echo,
-        noise,
+      await session.setOutputDevice(audio.outputDeviceId || undefined);
+      if (!mountedRef.current) return;
+      appliedAudioRef.current = audio;
+      await session.connect(
+        serverHost.trim(),
+        parseInt(serverPort, 10) || 4464,
+        audio.inputDeviceId || undefined,
+        audio.agc,
+        audio.echo,
+        audio.noise,
         clientName.trim() || undefined,
       );
-
-      // On iOS Safari, AudioContext.resume() requires a user gesture and may
-      // not have resolved yet. If the context is still suspended, show a
-      // one-time tap banner so the user can unlock audio output without
-      // having to disconnect and reconnect.
-      if (isIOS() && engine.session.isAudioSuspended()) {
-        setShowIosPrompt(true);
-      }
+      setAudioRunning(true);
+      promptIfSuspended(session);
     } catch (error) {
-      // An AbortError is the connect being cancelled by our own disconnect.
-      if (error instanceof Error && error.name === "AbortError") return;
+      if (isAbort(error)) return;
       console.error("Failed to connect:", error);
       setConnectError(`Connection failed: ${errorMessage(error)}`);
     } finally {
@@ -394,9 +432,82 @@ export default function Demo() {
     }
   };
 
-  const handleDisconnect = () => {
-    void engine?.session.disconnect();
+  const handleConnect = () => {
+    const audio = wantedAudioRef.current;
+    if (!engine || !audio || inputDeviceChannels === undefined || outputDeviceChannels == null) {
+      return;
+    }
+    if (!serverHost.trim()) {
+      setConnectError("Please enter a server host.");
+      return;
+    }
+    if (connectingRef.current) return;
+    void dial(engine, audio, inputDeviceChannels, outputDeviceChannels);
   };
+
+  const handleDisconnect = () => {
+    if (engine) void hangUp(engine.session);
+  };
+
+  // Bring a live connection's audio in line with the selected settings. Only
+  // audio restarts, unless the number of channels sent changes (switching to
+  // or from Stereo): that is fixed for a connection, so it takes a reconnect.
+  // Settings changed while this runs are picked up by its next pass.
+  const syncAudio = async (engine: DemoEngine) => {
+    const { session } = engine;
+    // Read afresh after every await: the connection may have ended meanwhile.
+    const isConnected = () => session.getState() === "connected";
+    if (syncingAudioRef.current) return;
+    syncingAudioRef.current = true;
+    try {
+      for (;;) {
+        const wanted = wantedAudioRef.current;
+        const applied = appliedAudioRef.current;
+        // Nothing applied: a previous mount's connection, on its way down.
+        if (!wanted || !applied || !isConnected() || sameAudioSettings(wanted, applied)) return;
+        appliedAudioRef.current = wanted;
+        setConnectError(null);
+        setAudioRunning(false);
+        try {
+          await session.stopAudio();
+          const inputChannels = await probeInput(wanted.inputDeviceId);
+          const outputChannels = (await probeOutput(wanted.outputDeviceId)) ?? 2;
+          if (!isConnected()) return;
+          if (!sameAudioSettings(wantedAudioRef.current ?? wanted, wanted)) continue;
+
+          const mode = CAPTURE_MODES[effectiveCaptureMode(inputChannels, wanted.captureMode)];
+          if (mode.sendChannels !== session.getSendChannels()) {
+            setBusy(true);
+            await hangUp(session);
+            if (!mountedRef.current) return;
+            await dial(engine, wanted, inputChannels, outputChannels);
+            continue;
+          }
+
+          session.setOutputChannels(outputChannelsFor(outputChannels));
+          session.setInputChannels(mode.inputChannels);
+          await session.setOutputDevice(wanted.outputDeviceId || undefined);
+          if (!isConnected()) return;
+          await session.startAudio(wanted.inputDeviceId || undefined, wanted.agc, wanted.echo, wanted.noise);
+          setAudioRunning(true);
+          promptIfSuspended(session);
+        } catch (error) {
+          if (isAbort(error)) return;
+          console.error("Failed to restart audio:", error);
+          setConnectError(`Could not restart audio: ${errorMessage(error)}`);
+        }
+      }
+    } finally {
+      syncingAudioRef.current = false;
+    }
+  };
+
+  useEffect(() => {
+    wantedAudioRef.current = { inputDeviceId, outputDeviceId, agc, echo, noise, captureMode };
+    if (engine && connected) void syncAudio(engine);
+    // syncAudio is left out: it is a new function every render, and what it
+    // closes over (the connection settings) is locked while connected.
+  }, [engine, connected, inputDeviceId, outputDeviceId, agc, echo, noise, captureMode]);
 
   const handleIosResume = async () => {
     try {
@@ -571,7 +682,7 @@ export default function Demo() {
             id="input-device"
             className="select"
             value={inputDeviceId}
-            disabled={configLocked}
+            disabled={audioLocked}
             onChange={(e) => setInputDeviceId(e.target.value)}
           >
             {devices.inputDevices.map((d) => (
@@ -588,7 +699,7 @@ export default function Demo() {
               id="output-device"
               className="select"
               value={outputDeviceId}
-              disabled={configLocked}
+              disabled={audioLocked}
               onChange={(e) => setOutputDeviceId(e.target.value)}
             >
               {devices.outputDevices.map((d) => (
@@ -621,21 +732,21 @@ export default function Demo() {
             line1="AGC"
             line2="Auto Gain"
             onClick={() => setAgc(!agc)}
-            disabled={configLocked}
+            disabled={audioLocked}
           />
           <ToggleButton
             active={echo}
             line1="Echo"
             line2="Cancellation"
             onClick={() => setEcho(!echo)}
-            disabled={configLocked}
+            disabled={audioLocked}
           />
           <ToggleButton
             active={noise}
             line1="Noise"
             line2="Suppression"
             onClick={() => setNoise(!noise)}
-            disabled={configLocked}
+            disabled={audioLocked}
           />
           {inputDeviceChannels === 1 ? (
             <ToggleButton active={false} line1="Mono" line2="1 ch" onClick={() => {}} disabled />
@@ -646,7 +757,7 @@ export default function Demo() {
                 line1={CAPTURE_MODES[shownCaptureMode].line1}
                 line2={CAPTURE_MODES[shownCaptureMode].line2}
                 onClick={() => setCaptureMode(CAPTURE_MODES[shownCaptureMode].next)}
-                disabled={configLocked}
+                disabled={audioLocked}
               />
             )
           )}
@@ -691,7 +802,7 @@ export default function Demo() {
 
         <LevelMeters
           engine={engine}
-          active={connected}
+          active={connected && audioRunning}
           idleInputChannels={CAPTURE_MODES[shownCaptureMode].sendChannels}
           idleOutputChannels={outputChannelsFor(outputDeviceChannels ?? 2)}
         />
