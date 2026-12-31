@@ -418,6 +418,8 @@ pub struct WebTripSession {
     send_channels: Cell<u8>,
     /// Channels asked back from the peer (advertised in every outbound header)
     receive_channels: Cell<u8>,
+    /// Kept for connections opened later; see `setQueueBuffer`.
+    queue_buffer: Cell<u32>,
     /// Input device channels to capture (the first N, clamped to the device)
     input_channels: Cell<u8>,
     /// Output device channels to play to (the first N, clamped to the device)
@@ -475,6 +477,7 @@ impl WebTripSession {
             receive_fpp,
             send_channels: Cell::new(send_channels),
             receive_channels: Cell::new(receive_channels),
+            queue_buffer: Cell::new(0),
             input_channels: Cell::new(2),
             output_channels: Cell::new(2),
             on_state_change: Rc::new(RefCell::new(None)),
@@ -568,6 +571,18 @@ impl WebTripSession {
     #[wasm_bindgen(js_name = getReceiveChannels)]
     pub fn get_receive_channels(&self) -> u8 {
         self.receive_channels.get()
+    }
+
+    /// Set a studio's queue buffer: extra milliseconds of headroom on top of
+    /// the automatic jitter buffer, as JackTrip's `-q auto<ms>`, or 0
+    /// (default) for fully automatic. Takes effect at any time, on live
+    /// connections and on later ones.
+    #[wasm_bindgen(js_name = setQueueBuffer)]
+    pub fn set_queue_buffer(&self, queue_buffer: u32) {
+        self.queue_buffer.set(queue_buffer);
+        for connection in self.connections.borrow().iter() {
+            connection.buffers.regulator.set_headroom_ms(f64::from(queue_buffer));
+        }
     }
 
     /// Set how many input device channels to capture (default 2, at most 32):
@@ -1462,6 +1477,7 @@ impl WebTripSession {
         let id = self.next_connection_id.get();
         self.next_connection_id.set(id + 1);
         let buffers = StreamBuffers::new(self.send_channels.get(), self.receive_channels.get(), self.receive_fpp);
+        buffers.regulator.set_headroom_ms(f64::from(self.queue_buffer.get()));
         self.connections.borrow_mut().push(Connection {
             id,
             transport: Rc::new(RefCell::new(None)),
@@ -2865,6 +2881,25 @@ mod tests {
             Some((1, 256, true)),
             "the second peer's channel count and fpp must be adopted"
         );
+        session.disconnect().await;
+    }
+
+    /// The queue buffer reaches a connection that is already up, and every
+    /// connection opened afterwards, whose regulator is new.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen_test]
+    async fn queue_buffer_applies_to_live_and_later_connections() {
+        let session = new_session();
+        let headroom = |session: &WebTripSession| session.connections.borrow()[0].buffers.regulator.headroom_setting_ms();
+        let connect = || session.connect_with_test_transport(true, Box::new(MockTransport::new()), CONNECT_TIMEOUT_MS);
+
+        connect().await.expect("connect should succeed");
+        session.set_queue_buffer(20);
+        assert_eq!(headroom(&session), 20.0);
+
+        session.disconnect().await;
+        connect().await.expect("connect should succeed");
+        assert_eq!(headroom(&session), 20.0);
         session.disconnect().await;
     }
 

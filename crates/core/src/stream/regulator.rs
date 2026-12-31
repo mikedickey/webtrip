@@ -967,6 +967,10 @@ struct Shared {
     // payload/config based on one of these — `last_seq_in` / `PacketSlot::seq`
     // carry the Acquire/Release handshake.
     pub_tolerance_bits: AtomicU64,
+    /// Auto mode's headroom in milliseconds, negative for variable headroom.
+    /// Set from any thread; the consumer takes it up at its next tolerance
+    /// update. Relaxed: it guards no other memory.
+    headroom_setting_bits: AtomicU64,
     pub_headroom_bits: AtomicU64,
     pub_max_latency_bits: AtomicU64,
     pub_glitches: AtomicU64,
@@ -985,8 +989,9 @@ struct ConsumerState {
     packets_in_past: usize,
     up_to_now: usize,
     beyond_now: usize,
-    // Configuration, fixed at construction
+    // Configuration: the mode is fixed at construction
     auto_mode: bool,
+    /// The consumer's copy of `Shared::headroom_setting_bits`.
     auto_headroom: f64,
     /// Crossfade ramps, `MAX_FPP` long, valid for `[..fpp]`.
     fade_up: Vec<f32>,
@@ -1185,6 +1190,7 @@ impl Regulator {
             packets_rejected: AtomicU64::new(0),
             packets_received: AtomicU64::new(0),
             pub_tolerance_bits: AtomicU64::new(f64_to_bits(initial_tolerance)),
+            headroom_setting_bits: AtomicU64::new(f64_to_bits(auto_headroom)),
             pub_headroom_bits: AtomicU64::new(f64_to_bits(current_headroom)),
             pub_max_latency_bits: AtomicU64::new(0),
             pub_glitches: AtomicU64::new(0),
@@ -1227,6 +1233,23 @@ impl Regulator {
             shared,
             consumer: UnsafeCell::new(consumer),
         }
+    }
+
+    /// Change auto mode's headroom while the stream runs, as JackTrip's
+    /// `setQueueBufferLength` does for `-q auto<ms>`: a positive value is a
+    /// fixed headroom in milliseconds, and zero lets the headroom vary with
+    /// glitches. Safe to call from any thread; it applies from the next
+    /// tolerance update. Has no effect on a fixed-tolerance regulator.
+    pub fn set_headroom_ms(&self, headroom_ms: f64) {
+        let setting = if headroom_ms > 0.0 { headroom_ms } else { -1.0 };
+        self.shared
+            .headroom_setting_bits
+            .store(f64_to_bits(setting), Ordering::Relaxed);
+    }
+
+    /// The headroom last asked for, in milliseconds; zero for variable.
+    pub fn headroom_setting_ms(&self) -> f64 {
+        f64_from_bits(self.shared.headroom_setting_bits.load(Ordering::Relaxed)).max(0.0)
     }
 
     /// Push a received packet into the buffer. Producer side: call from one
@@ -1954,6 +1977,17 @@ impl ConsumerState {
         let total_glitches = self.pull_stats.underruns + self.pull_stats.overruns;
         let new_glitches = total_glitches.saturating_sub(self.last_glitches);
         self.last_glitches = total_glitches;
+
+        let headroom = f64_from_bits(sh.headroom_setting_bits.load(Ordering::Relaxed));
+        if headroom != self.auto_headroom {
+            self.auto_headroom = headroom;
+            if headroom < 0.0 {
+                // start over, with a warmup like a new stream's
+                self.current_headroom = 0.0;
+                self.skip_auto_headroom = true;
+                self.auto_headroom_start_time = now + AUTO_INIT_DURATION_MS;
+            }
+        }
 
         // Skip warmup period
         if now <= self.auto_headroom_start_time {
@@ -2848,6 +2882,32 @@ mod tests {
 
         // current_headroom should track the configured (positive) auto_headroom.
         assert!((consumer(&mut reg).current_headroom - consumer(&mut reg).auto_headroom).abs() < 1e-9);
+    }
+
+    /// A headroom set while the stream runs applies from the next tolerance
+    /// update, and going back to zero restarts variable headroom the way the
+    /// C++ `setQueueBufferLength(-500)` does.
+    #[test]
+    fn test_headroom_can_change_while_running() {
+        let mut reg = Regulator::with_params(1, 32, 48_000, -500.0);
+        consumer(&mut reg).push_stats.long_term_max = 4.0;
+        consumer(&mut reg).push_stats.long_term_std_dev = 1.0;
+        consumer(&mut reg).pull_stats.long_term_max = 2.0;
+        consumer(&mut reg).pull_stats.long_term_std_dev = 0.5;
+        update_tolerance(&mut reg, 7000.0);
+        assert_eq!(consumer(&mut reg).tolerance_ms, 5.0);
+
+        reg.set_headroom_ms(20.0);
+        update_tolerance(&mut reg, 7100.0);
+        assert_eq!(consumer(&mut reg).current_headroom, 20.0);
+        assert_eq!(consumer(&mut reg).tolerance_ms, 25.0);
+
+        reg.set_headroom_ms(0.0);
+        update_tolerance(&mut reg, 8000.0);
+        assert_eq!(consumer(&mut reg).current_headroom, 0.0);
+        assert_eq!(consumer(&mut reg).tolerance_ms, 5.0);
+        assert!(consumer(&mut reg).auto_headroom < 0.0, "headroom must be variable again");
+        assert_eq!(consumer(&mut reg).auto_headroom_start_time, 8000.0 + AUTO_INIT_DURATION_MS);
     }
 
     /// Fixed (non-auto) tolerance mode must ignore the auto-tolerance machinery
