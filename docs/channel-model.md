@@ -374,7 +374,8 @@ connected (`syncAudio`). The demo then stops audio, applies the device counts
 and starts audio again, leaving the connection up. Switching to or from Stereo
 changes the send count, which is fixed for a connection, so that disconnects and
 reconnects instead. Host, port, client name and transport stay locked until the
-session is back to idle; gain, volume, and monitor mix are always live.
+session is back to idle, and Restore Defaults leaves them alone until then; gain,
+volume, and monitor mix are always live.
 
 ---
 

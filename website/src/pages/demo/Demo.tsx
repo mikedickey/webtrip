@@ -509,6 +509,17 @@ export default function Demo() {
     // closes over (the connection settings) is locked while connected.
   }, [engine, connected, inputDeviceId, outputDeviceId, agc, echo, noise, captureMode]);
 
+  // While connected, the connection settings keep describing the live
+  // connection (and a reconnect for Stereo dials them), so only the rest reset.
+  const handleRestoreDefaults = () => {
+    if (!engine || !devices) return;
+    const defaults = defaultSettings(devices);
+    applySettings(
+      engine,
+      configLocked ? { ...defaults, serverHost, serverPort, clientName, transportChoice } : defaults,
+    );
+  };
+
   const handleIosResume = async () => {
     try {
       await engine?.session.resumeAudio();
@@ -809,8 +820,8 @@ export default function Demo() {
 
         <button
           className="action-btn secondary reset-btn"
-          disabled={configLocked}
-          onClick={() => applySettings(engine, defaultSettings(devices))}
+          disabled={audioLocked}
+          onClick={handleRestoreDefaults}
         >
           Restore Defaults
         </button>
