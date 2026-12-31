@@ -38,71 +38,6 @@ pub enum Period {
     P2048 = 2048,
 }
 
-/// The `queueBuffer` setting of a studio or device. A larger value absorbs
-/// more jitter from unstable connections at the cost of added latency.
-///
-/// What the number means depends on who reads it. It copies JackTrip's `-q`
-/// option, which changes meaning with other settings:
-///
-/// | Reader | `0` | `N` |
-/// |---|---|---|
-/// | Studios, and the clients that connect to them | automatic | automatic, plus `N` ms of headroom |
-/// | Devices with [`BufferStrategy::Broadcast`] (3) | automatic, plus 3 ms of headroom | a fixed tolerance of `N` ms |
-/// | Devices with other strategies | automatic | a fixed queue of `N` packets |
-///
-/// For a session in a studio, `webtrip::web::JitterBuffer::Auto` matches `0`
-/// and `AutoWithHeadroom` matches any other value.
-///
-/// These variants are the values the REST API documents. A studio can be saved
-/// with others, up to at least 100, which this type does not deserialize.
-#[cfg_attr(feature = "wasm", derive(Tsify))]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize_repr, Deserialize_repr)]
-#[cfg_attr(feature = "wasm", tsify(into_wasm_abi, from_wasm_abi))]
-#[repr(u8)]
-pub enum QueueBuffer {
-    /// `0`: automatic
-    Q0 = 0,
-    /// `2`
-    Q2 = 2,
-    /// `3`
-    Q3 = 3,
-    /// `4`
-    #[default]
-    Q4 = 4,
-    /// `5`
-    Q5 = 5,
-    /// `6`
-    Q6 = 6,
-    /// `7`
-    Q7 = 7,
-    /// `8`
-    Q8 = 8,
-    /// `10`
-    Q10 = 10,
-    /// `12`
-    Q12 = 12,
-    /// `14`
-    Q14 = 14,
-    /// `16`
-    Q16 = 16,
-    /// `18`
-    Q18 = 18,
-    /// `20`
-    Q20 = 20,
-    /// `22`
-    Q22 = 22,
-    /// `24`
-    Q24 = 24,
-    /// `26`
-    Q26 = 26,
-    /// `28`
-    Q28 = 28,
-    /// `30`
-    Q30 = 30,
-    /// `32`
-    Q32 = 32,
-}
-
 /// Network jitter-buffer strategy, passed through to JackTrip's
 /// `--bufstrategy` option. Studios ignore it and always use 3.
 #[cfg_attr(feature = "wasm", derive(Tsify))]
@@ -344,13 +279,12 @@ mod tests {
     #[test]
     fn integer_enums_serialize_as_their_wire_values() {
         // Pins the serde_repr integers the API uses for these enums.
-        let cases: [(String, &str); 9] = [
+        let cases: [(String, &str); 8] = [
             (serde_json::to_string(&BroadcastVisibility::Offline).unwrap(), "0"),
             (serde_json::to_string(&BroadcastVisibility::Public).unwrap(), "1"),
             (serde_json::to_string(&BroadcastVisibility::Unlisted).unwrap(), "2"),
             (serde_json::to_string(&BroadcastVisibility::PrivateRecording).unwrap(), "3"),
             (serde_json::to_string(&BroadcastVisibility::StemRecording).unwrap(), "4"),
-            (serde_json::to_string(&QueueBuffer::Q0).unwrap(), "0"),
             (serde_json::to_string(&Period::P2048).unwrap(), "2048"),
             (serde_json::to_string(&Quality::Lossless).unwrap(), "2"),
             (serde_json::to_string(&SampleRate::Rate44100).unwrap(), "44100"),
