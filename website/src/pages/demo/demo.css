@@ -681,6 +681,12 @@
   white-space: nowrap;
 }
 
+/* Word labels: the end ones line up with the slider's edges. */
+.fader-inset-marks .fader-mark {
+  left: calc(100% * var(--fraction));
+  transform: translateX(calc(-100% * var(--fraction)));
+}
+
 .fader-input {
   -webkit-appearance: none;
   appearance: none;

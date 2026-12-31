@@ -8,7 +8,7 @@ import {
   type SessionState,
 } from "../../lib/webtrip";
 import LevelMeters from "./LevelMeters";
-import { Fader, Trim } from "./Slider";
+import { Fader, MonitorMix, Trim } from "./Slider";
 import { levelsFor } from "./levels";
 import StatsPanel from "./StatsPanel";
 import {
@@ -169,7 +169,7 @@ export default function Demo() {
   const [trimGain, setTrimGain] = useState(1);
   const [inputMuted, setInputMuted] = useState(false);
   const [outputVolume, setOutputVolume] = useState(1);
-  const [monitorVolume, setMonitorVolume] = useState(0);
+  const [monitorMix, setMonitorMix] = useState(0);
 
   const [showIosPrompt, setShowIosPrompt] = useState(false);
 
@@ -196,11 +196,11 @@ export default function Demo() {
     setTrimGain(s.inputGain);
     setInputMuted(s.inputMuted);
     setOutputVolume(s.outputVolume);
-    setMonitorVolume(s.monitorVolume);
+    setMonitorMix(s.monitorMix);
     eng.params.setInputGain(s.inputGain);
     eng.params.setInputMuted(s.inputMuted);
     eng.params.setOutputVolume(s.outputVolume);
-    eng.params.setMonitorVolume(s.monitorVolume);
+    eng.params.setMonitorMix(s.monitorMix);
   };
 
   // Persist on every change, but only once the saved settings have been
@@ -210,12 +210,12 @@ export default function Demo() {
     saveSettings({
       serverHost, serverPort, clientName, transportChoice,
       inputDeviceId, outputDeviceId, agc, echo, noise, captureMode,
-      inputGain: trimGain, inputMuted, outputVolume, monitorVolume,
+      inputGain: trimGain, inputMuted, outputVolume, monitorMix,
     });
   }, [
     phase, serverHost, serverPort, clientName, transportChoice,
     inputDeviceId, outputDeviceId, agc, echo, noise, captureMode,
-    trimGain, inputMuted, outputVolume, monitorVolume,
+    trimGain, inputMuted, outputVolume, monitorMix,
   ]);
 
   // Bumped by the retry button on the engine-error screen; getDemoEngine()
@@ -680,14 +680,11 @@ export default function Demo() {
               engine.params.setOutputVolume(v);
             }}
           />
-          <Fader
-            label="Monitor"
-            levels={levels}
-            value={monitorVolume}
-            defaultValue={0}
-            onChange={(v) => {
-              setMonitorVolume(v);
-              engine.params.setMonitorVolume(v);
+          <MonitorMix
+            value={monitorMix}
+            onChange={(mix) => {
+              setMonitorMix(mix);
+              engine.params.setMonitorMix(mix);
             }}
           />
         </div>

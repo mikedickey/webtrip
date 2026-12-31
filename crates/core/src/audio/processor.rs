@@ -219,7 +219,7 @@ impl AudioProcessor {
             input_gain: load_f32(&self.params.input_gain),
             input_muted: self.params.get_input_muted(),
             send_channels,
-            monitor_volume: load_f32(&self.params.monitor_volume),
+            monitor_mix: load_f32(&self.params.monitor_mix),
             output_volume: load_f32(&self.params.output_volume),
         };
 
@@ -453,10 +453,9 @@ mod tests {
         const FRAMES: usize = 128;
         const LEFT: f32 = 0.25;
         const RIGHT: f32 = -0.5;
-        const MONITOR: f32 = 0.5;
 
         let params: &'static AudioParams = Box::leak(Box::new(AudioParams::default()));
-        params.set_monitor_volume(MONITOR).unwrap();
+        params.set_monitor_mix(1.0).unwrap();
 
         let mut ring = RingBuffer::new();
         ring.set_wire_format(2);
@@ -488,21 +487,21 @@ mod tests {
             );
         }
 
-        // The monitor mix must reach the output planes 1:1 at monitor volume,
-        // with both source channels still distinguishable (no downmix, no
+        // All-local passes the capture to the output planes unchanged, with
+        // both source channels still distinguishable (no downmix, no
         // channel-0-only copy). The peer stream is silence (no regulator).
         for frame in 0..FRAMES {
             let left = output[frame];
             let right = output[FRAMES + frame];
             assert!(
-                (left - LEFT * MONITOR).abs() < EPS,
+                (left - LEFT).abs() < EPS,
                 "output plane 0 frame {frame}: expected {}, got {left}",
-                LEFT * MONITOR
+                LEFT
             );
             assert!(
-                (right - RIGHT * MONITOR).abs() < EPS,
+                (right - RIGHT).abs() < EPS,
                 "output plane 1 frame {frame}: expected {}, got {right}",
-                RIGHT * MONITOR
+                RIGHT
             );
         }
     }
@@ -601,10 +600,9 @@ mod tests {
     fn test_process_input_mute_zeroes_send_and_keeps_meter() {
         const FRAMES: usize = 128;
         const LEVEL: f32 = 0.4;
-        const MONITOR: f32 = 0.5;
 
         let params: &'static AudioParams = Box::leak(Box::new(AudioParams::default()));
-        params.set_monitor_volume(MONITOR).unwrap();
+        params.set_monitor_mix(1.0).unwrap();
         params.set_input_muted(true);
 
         let mut ring = RingBuffer::new();
@@ -668,10 +666,10 @@ mod tests {
         assert_eq!(params.get_input_peak(), 0.0);
     }
 
-    /// The output meter reads what the device plays: after both the monitor and
-    /// output volumes, so boosting either past full scale clips it while the
-    /// input meter stays clean. The two meters share no state: resetting one
-    /// leaves the other's peak and clip latch alone.
+    /// The output meter reads what the device plays: after the monitor
+    /// mix and the output volume, so boosting the output past full scale clips
+    /// it while the input meter stays clean. The two meters share no state:
+    /// resetting one leaves the other's peak and clip latch alone.
     #[test]
     fn test_process_meters_output_after_volumes_independently_of_input() {
         const FRAMES: usize = 128;
@@ -683,17 +681,16 @@ mod tests {
         };
 
         run(0.5);
-        assert_eq!(params.get_output_level(), 0.0, "with the monitor off the capture is not heard");
+        assert_eq!(params.get_output_level(), 0.0, "at the default all-remote mix the capture is not heard");
 
-        params.set_monitor_volume(0.5).unwrap();
-        params.set_output_volume(0.5).unwrap();
-        run(0.5); // ramps up to, and ends on, the new volumes
+        params.set_monitor_mix(1.0).unwrap();
+        params.set_output_volume(0.25).unwrap();
+        run(0.0); // settle on the new mix and volume in silence: their ramps overshoot as they cross
         params.reset_output_peak();
         run(0.5);
-        assert_eq!(params.get_output_peak(), 0.125, "0.5 through both volumes at 0.5");
-        assert_eq!(params.get_input_peak(), 0.5, "the volumes do not move the input meter");
+        assert_eq!(params.get_output_peak(), 0.125, "0.5 all local through an output volume of 0.25");
+        assert_eq!(params.get_input_peak(), 0.5, "the mix and volume do not move the input meter");
 
-        params.set_monitor_volume(1.0).unwrap();
         params.set_output_volume(1.5).unwrap();
         run(0.75);
         run(0.75);
@@ -721,7 +718,7 @@ mod tests {
     fn test_process_meters_each_channel_and_forgets_removed_ones() {
         const FRAMES: usize = 128;
         let params: &'static AudioParams = Box::leak(Box::new(AudioParams::default()));
-        params.set_monitor_volume(1.0).unwrap();
+        params.set_monitor_mix(1.0).unwrap();
         let mut processor = AudioProcessor::new(params);
         let mut run = |levels: &[f32]| {
             let mut out = vec![0.0f32; FRAMES * levels.len()];

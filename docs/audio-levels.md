@@ -1,19 +1,21 @@
 # Audio Levels: Samples, Gain and Meters
 
 This document is the standard for how WebTrip represents audio samples, how
-it changes their amplitude (gain, volume, monitor level), how people control
-those amplitudes, and how levels are shown. Every part of WebTrip follows it:
-the Rust crates, the JavaScript API, the demo, and anything persisted. The
-controls are modeled on the ones in DAWs and digital mixers, so they behave
-the way musicians and engineers already expect.
+it changes their amplitude (gain, volume), how it balances signals (the
+monitor mix), how people control both, and how levels are shown. Every part of
+WebTrip follows it: the Rust crates, the JavaScript API, the demo, and
+anything persisted. The controls are modeled on the ones in DAWs and digital
+mixers, so they behave the way musicians and engineers already expect.
 
 The short version:
 
 | Concern | Representation |
 |---|---|
 | Samples | `f32`, full scale = ±1.0 |
-| Amplitude values (gain, volume, monitor) in code, APIs and storage | `f32` linear multiplier: 0.0 = silence, 1.0 = no change |
+| Amplitude values (gain, volume) in code, APIs and storage | `f32` linear multiplier: 0.0 = silence, 1.0 = no change |
+| Mix values (the monitor mix) in code, APIs and storage | `f32` balance: 0.0 = all remote, 1.0 = all local |
 | Amplitude controls people see | dB |
+| Mix controls people see | remote / local split |
 | Meters people see | dBFS, sample peak |
 
 ---
@@ -70,7 +72,7 @@ overload from the meters, which then couldn't report it.
 ## Amplitude Values
 
 An **amplitude value** is any setting that scales a signal: input gain,
-output volume, monitor level, a send level, a per-participant level. Each
+output volume, a send level, a per-participant level. Each
 one is:
 
 - **A single `f32` linear multiplier.** Each sample is multiplied by it.
@@ -104,8 +106,33 @@ capture path (network send and local monitor of the capture) so the hub keeps
 receiving timed silent packets. The trim setting is left unchanged; unmute
 restores the audible path without rewriting gain.
 
-Output and monitor faders still reach silence at 0.0 — those are levels, not
-a mute switch.
+The output fader still reaches silence at 0.0 — that is a level, not a mute
+switch.
+
+### Mix
+
+The **monitor mix** (`setMonitorMix` / `getMonitorMix`) sets the balance
+between what the other players send (remote) and your own capture (local). It
+is not a multiplier. It is an `f32` from 0.0 (all remote, the default) to 1.0
+(all local), stored and passed as that number. The engine turns it into two
+gains on an equal-power curve, then applies the output volume to the result:
+
+```text
+remote_gain = cos(mix · π/2)
+local_gain  = sin(mix · π/2)
+output      = (remote × remote_gain + local × local_gain) × output_volume
+```
+
+- **Loudness stays about even** as the mix moves, because the squares of the
+  two gains always sum to 1. At 0.5 both are about 0.707 (−3 dB).
+- **The ends are exact.** 0.0 gives gains of exactly 1 and 0, and 1.0 gives
+  exactly 0 and 1. The silent side is skipped rather than multiplied by 0, so
+  a NaN or infinite sample on it can't reach the output.
+- **The two gains ramp**, not the mix value: each goes linearly from its old
+  value to its new one across a block, as described in
+  [Smoothing](#smoothing).
+- **The setter follows the same rules as the others.** It rejects NaN,
+  infinities and negative values, and clamps values above 1.0 to 1.0.
 
 ### Smoothing
 
@@ -123,7 +150,9 @@ ends in exact silence and a ramp to 1.0 ends as a true no-op.
 | Input gain | trim | −24 … +24 | 0.0631 … 15.85 (API also accepts 0.0) | 0 dB (1.0) |
 | Input mute | mute switch | muted / unmuted | `true` / `false` | unmuted |
 | Output volume | fader | −∞ … +6 | 0.0 … 1.995 | 0 dB (1.0) |
-| Monitor level | fader | −∞ … +6 | 0.0 … 1.995 | −∞ (0.0, off) |
+
+The monitor mix has no dB range. It runs from 0.0 to 1.0 and defaults to 0.0
+(see [Mix](#mix)).
 
 The engine enforces only `0.0 ≤ value ≤ maximum`. The −24 dB floor on input
 gain belongs to the trim control people use. An API caller may set any value
@@ -138,12 +167,12 @@ top out at +6 dB. Input trim on DAWs and digital mixers is typically around
 ## Human-Facing Controls
 
 People hear loudness roughly logarithmically: doubling a sample's value
-(+6 dB) doesn't sound twice as loud. **Every control a person adjusts is in
-dB.** The UI converts dB to the linear value when it sends to an API or
-stores, and converts back when it reads. Persisted settings and API calls
-never carry dB.
+(+6 dB) doesn't sound twice as loud. **Every amplitude control a person
+adjusts is in dB.** The UI converts dB to the linear value when it sends to an
+API or stores, and converts back when it reads. Persisted settings and API
+calls never carry dB.
 
-### Faders (output, monitor, and other levels)
+### Faders (output and other levels)
 
 A fader works like a DAW channel fader:
 
@@ -174,6 +203,17 @@ channel:
   current trim, and unmuting restores the audible path at that setting.
 - Double-clicking the trim resets it to 0 dB.
 
+### Monitor mix
+
+The monitor mix is a balance between two signals, so it isn't shown in dB:
+
+- Its travel is linear from 0.0 (Remote) to 1.0 (Local) in steps of 0.01, with
+  a line at the center.
+- The readout shows the position as a remote / local split (`70 / 30`), and
+  says `Remote` or `Local` at the ends. The split is the slider's position, not
+  the two gains.
+- Double-clicking the slider resets it to Remote.
+
 ### Display precision
 
 Converting dB → linear → dB in `f32` doesn't return exactly the starting
@@ -197,8 +237,8 @@ sample of ±1.0.**
     a stereo capture sent as mono is one channel, at the level of the average.
     A channel that clips before the mixdown lights the clip indicator only if
     the average reaches full scale too.
-  - *Output* reads the final mix sent to the output device: peer stream plus
-    monitor, after the output and monitor volumes.
+  - *Output* reads the final mix sent to the output device: peer stream and
+    monitor, after the monitor mix and the output volume.
 - **Each channel has its own level, peak hold and clip latch.** The input
   methods are below; the output ones have `Output` in place of `Input`.
 
@@ -288,7 +328,8 @@ When you add or change anything that touches amplitude:
       control's maximum.
 - [ ] Changes ramp across one block.
 - [ ] APIs and persisted settings carry the linear value. The UI shows and
-      edits dB, using a fader or trim as described above.
+      edits dB, using a fader or trim as described above. A mix is shown as a
+      split instead.
 - [ ] Meters publish linear sample peak. The UI draws dBFS from −60 to +6 with
       peak hold and a latching clip indicator.
 - [ ] dB conversion uses the shared helpers.

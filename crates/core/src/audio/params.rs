@@ -17,7 +17,7 @@ pub(crate) fn store_f32(atomic: &AtomicU32, value: f32) {
     atomic.store(value.to_bits(), Ordering::Relaxed);
 }
 
-/// An amplitude setter was given a value that is not a finite number ≥ 0.
+/// A level or mix setter was given a value that is not a finite number ≥ 0.
 ///
 /// In JavaScript the setter throws an `Error` with this message.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -28,7 +28,7 @@ pub struct InvalidAmplitude {
 
 impl std::fmt::Display for InvalidAmplitude {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "an amplitude must be a finite linear value >= 0, got {}", self.value)
+        write!(f, "a level or mix must be a finite value >= 0, got {}", self.value)
     }
 }
 
@@ -136,16 +136,17 @@ impl StreamMeters {
 /// Controls and meters shared between the control thread and the audio thread.
 ///
 /// Every field is an atomic, so any thread may call any method at any time.
-/// The control side sets gain and volumes; the
+/// The control side sets the gain, volume and monitor mix; the
 /// [`AudioProcessor`](crate::audio::processor::AudioProcessor) reads them each
 /// callback and writes the input and output meters and callback count back.
 ///
 /// Every amplitude, control or meter, is an `f32` linear value (0.0 is silence,
 /// 1.0 is unity, i.e. 0 dB or 0 dBFS), stored as its bits in an `AtomicU32`.
-/// Convert to and from dB with [`level`](crate::audio::level). See
-/// `docs/audio-levels.md` for the standard these follow.
+/// Convert to and from dB with [`level`](crate::audio::level). The monitor mix
+/// is stored the same way, but is a balance from 0.0 to 1.0, not an amplitude.
+/// See `docs/audio-levels.md` for the standard these follow.
 ///
-/// In Rust, create one with [`Default`] (unity gain, unity output, monitor off)
+/// In Rust, create one with [`Default`] (unity gain, unity output, all-remote mix)
 /// and give the processor a `&'static` to it, e.g. `Box::leak(Box::default())`,
 /// or call [`create_audio_params`], which does that and returns an
 /// [`AudioParamsHandle`]. JavaScript callers get the handle from
@@ -158,14 +159,14 @@ pub struct AudioParams {
     /// When true, the capture path is zeroed after metering: silent frames
     /// still go to the network, and local meters keep reading the input.
     pub(crate) input_muted: AtomicBool,
-    /// Output volume, linear; scales the peer stream and the monitor together.
+    /// Output volume, linear; scales the mix of peer stream and monitor.
     pub(crate) output_volume: AtomicU32,
-    /// Monitor (hear yourself) level, linear; 0.0 is off.
-    pub(crate) monitor_volume: AtomicU32,
+    /// Monitor mix: 0.0 is all remote, 1.0 is all local (hear only yourself).
+    pub(crate) monitor_mix: AtomicU32,
     /// Meters of the capture, after input gain and any mixdown to fewer send
     /// channels, before input mute.
     pub(crate) input_meters: StreamMeters,
-    /// Meters of the mix sent to the output device, after every volume.
+    /// Meters of the mix sent to the output device, after the monitor mix and output volume.
     pub(crate) output_meters: StreamMeters,
     /// Total number of audio callbacks (process() calls)
     pub(crate) callback_count: AtomicU64,
@@ -177,7 +178,7 @@ impl Default for AudioParams {
             input_gain: AtomicU32::new(1.0f32.to_bits()),
             input_muted: AtomicBool::new(false),
             output_volume: AtomicU32::new(1.0f32.to_bits()),
-            monitor_volume: AtomicU32::new(0.0f32.to_bits()),
+            monitor_mix: AtomicU32::new(0.0f32.to_bits()),
             input_meters: StreamMeters::default(),
             output_meters: StreamMeters::default(),
             callback_count: AtomicU64::new(0),
@@ -294,20 +295,23 @@ audio_param_methods! {
         load_f32(&self.output_volume)
     }
 
-    /// Set the monitor level: a linear multiplier, 0.0 (off) up to +6 dB
-    /// (about 1.995). Larger values are clamped to the maximum.
+    /// Set the monitor mix: the balance between the peer stream (remote) and
+    /// your own capture (local), from 0.0 (all remote) to 1.0 (all local). The
+    /// curve is equal-power, so 0.5 is an equal split and loudness stays about
+    /// even in between. The output volume scales the result. Values above 1.0
+    /// are clamped to it.
     ///
     /// # Errors
     ///
-    /// [`InvalidAmplitude`] (a thrown `Error` in JavaScript) when `volume` is
+    /// [`InvalidAmplitude`] (a thrown `Error` in JavaScript) when `mix` is
     /// negative, NaN or infinite; the setting is left unchanged.
-    setMonitorVolume => fn set_monitor_volume(self, volume: f32) -> Result<(), InvalidAmplitude> {
-        set_amplitude(&self.monitor_volume, volume, fader_max())
+    setMonitorMix => fn set_monitor_mix(self, mix: f32) -> Result<(), InvalidAmplitude> {
+        set_amplitude(&self.monitor_mix, mix, 1.0)
     }
 
-    /// Get the monitor level (linear).
-    getMonitorVolume => fn get_monitor_volume(self) -> f32 {
-        load_f32(&self.monitor_volume)
+    /// Get the monitor mix, from 0.0 (all remote) to 1.0 (all local).
+    getMonitorMix => fn get_monitor_mix(self) -> f32 {
+        load_f32(&self.monitor_mix)
     }
 
     /// How many channels the input meter covers in the latest audio callback,
@@ -373,8 +377,8 @@ audio_param_methods! {
     }
 
     /// The bar level of one output channel, counted from 0: the sample peak of
-    /// the mix sent to the output device (peer stream plus monitor, after the
-    /// output and monitor volumes), rising instantly and falling back at a
+    /// the mix sent to the output device (peer stream and monitor, after the
+    /// monitor mix and output volume), rising instantly and falling back at a
     /// fixed rate. Linear; may exceed 1.0. A channel the output doesn't have
     /// reads 0.0.
     getOutputChannelLevel => fn get_output_channel_level(self, channel: u32) -> f32 {
@@ -456,7 +460,7 @@ mod tests {
         let controls: [(&str, Setter, Getter, f32); 3] = [
             ("input gain", AudioParams::set_input_gain, AudioParams::get_input_gain, input_gain_max()),
             ("output volume", AudioParams::set_output_volume, AudioParams::get_output_volume, fader_max()),
-            ("monitor volume", AudioParams::set_monitor_volume, AudioParams::get_monitor_volume, fader_max()),
+            ("monitor mix", AudioParams::set_monitor_mix, AudioParams::get_monitor_mix, 1.0),
         ];
         for (name, set, get, max) in controls {
             let p = AudioParams::default();

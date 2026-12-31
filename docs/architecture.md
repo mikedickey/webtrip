@@ -217,7 +217,7 @@ For real-time audio (~2.7ms intervals at 128 samples/48kHz), we need **synchrono
 
 `WebTripSession` runs the audio engine and the network connection independently:
 
-- `startAudio()` / `stopAudio()` bring the engine up and down (`getAudioState()`: `"stopped"` / `"running"`). With no connection the worklet monitors the input and plays nothing back.
+- `startAudio()` / `stopAudio()` bring the engine up and down (`getAudioState()`: `"stopped"` / `"running"`). With no connection the output carries only your own capture, at the monitor mix's local gain (silent at the default).
 - `connectNetwork()` / `disconnectNetwork()` dial and end a hub connection (`getState()`). With no engine, the connection still receives and sends nothing.
 - `connect()` is `startAudio` then `connectNetwork`, and owns the audio it started: `disconnect()` (or a failed connect) stops it. Audio already running when it is called is left alone. `disconnectNetwork()` ends the connection but leaves audio running, and hands it to the caller.
 
@@ -317,7 +317,7 @@ sequenceDiagram
     Note over NET: ⑧ deliver_received_packet<br/>→ regulator.push_at()<br/>(adopts the peer's channels<br/>and fpp from its first packet)
     NET-->>AW: Regulator<br/>(shared memory)
     Note over AW: ⑨ regulator.pop_frames_at()<br/>(exactly the wire frames this<br/>callback spans, conceals losses)
-    Note over AW: ⑩ Resample to the device<br/>rate (if it differs), map to<br/>the output's channels, mix<br/>with monitor, apply output<br/>volume
+    Note over AW: ⑩ Resample to the device<br/>rate (if it differs), map to<br/>the output's channels, apply<br/>monitor mix, apply output<br/>volume
     AW->>DEV: ⑪ PCM samples
 ```
 

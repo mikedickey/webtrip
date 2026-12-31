@@ -273,7 +273,7 @@ sequenceDiagram
     Note over AW: ⑩ AudioProcessor::process:<br/>regulator.pop_frames_at(<br/>remote_interleaved, wire<br/>frames this callback spans,<br/>now) → peer channel count<br/>(0 = silence).<br/>SimpleMixer::render resamples<br/>to the device rate (if it<br/>differs), then:
     Note over AW: ⑪ map_to_output(<br/>remote_interleaved,<br/>remote_channels,<br/>remote_mapped, out_channels)
     Note over AW: ⑫ map_to_output(<br/>captured_interleaved,<br/>in_channels, monitor_mapped,<br/>out_channels): SAME policy,<br/>applied to local capture for<br/>the "hear yourself" monitor
-    Note over AW: ⑬ mix: remote_mapped +<br/>monitor_mapped ×<br/>monitor_volume,<br/>× output_volume (ramped,<br/>never clamped)
+    Note over AW: ⑬ mix: (remote_mapped ×<br/>remote gain +<br/>monitor_mapped × local gain)<br/>× output_volume (gains from<br/>monitor_mix, ramped, never<br/>clamped)
     AW->>OUT: ⑭ worklet.js copies<br/>each outputViews[ch]<br/>into outputs[0][ch]
 ```
 
@@ -369,7 +369,7 @@ The demo applies all four counts in `handleConnect`, right before
 setters always take effect. So a remount never needs to re-sync the
 module-singleton session. Connection and device settings are locked from
 connect start until the session is back to idle; gain, volume, and monitor
-stay live.
+mix stay live.
 
 ---
 

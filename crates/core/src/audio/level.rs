@@ -14,7 +14,7 @@ pub const INPUT_GAIN_MAX_DB: f32 = 24.0;
 /// enforce it: an API caller may set any gain from 0.0 up to the maximum, and
 /// the trim's mute button sets 0.0.
 pub const INPUT_TRIM_MIN_DB: f32 = -24.0;
-/// Top of every fader (output volume, monitor level), in dB.
+/// Top of every fader (e.g. output volume), in dB.
 pub const FADER_MAX_DB: f32 = 6.0;
 /// Bottom of the meter scale, in dBFS. Lower readings show as −∞.
 pub const METER_MIN_DBFS: f32 = -60.0;
@@ -58,6 +58,23 @@ pub fn input_gain_max() -> f32 {
 /// The largest linear fader level the engine accepts ([`FADER_MAX_DB`]).
 pub fn fader_max() -> f32 {
     db_to_amplitude(FADER_MAX_DB)
+}
+
+/// The `(remote, local)` gains for a monitor mix from 0.0 (all remote) to 1.0
+/// (all local), on an equal-power curve: overall loudness stays about even as
+/// the mix moves.
+///
+/// The ends are exactly `(1.0, 0.0)` and `(0.0, 1.0)`; `cos(π/2)` in `f32` is
+/// not exactly 0.
+pub(crate) fn monitor_mix_gains(mix: f32) -> (f32, f32) {
+    if mix <= 0.0 {
+        (1.0, 0.0)
+    } else if mix >= 1.0 {
+        (0.0, 1.0)
+    } else {
+        let (local, remote) = (mix * std::f32::consts::FRAC_PI_2).sin_cos();
+        (remote, local)
+    }
 }
 
 /// JavaScript access to the range constants, which wasm-bindgen cannot export
@@ -120,6 +137,22 @@ mod tests {
         for (db, amplitude) in [(-120.0_f32, 1e-6_f32), (-6.0206, 0.5), (6.0206, 2.0), (40.0, 100.0)] {
             assert!((db_to_amplitude(db) - amplitude).abs() / amplitude < 1e-4, "{db} dB");
             assert!((amplitude_to_db(amplitude) - db).abs() < 1e-3, "{amplitude}");
+        }
+    }
+
+    /// The ends must be exact, so all-remote is a no-op and all-local lets no
+    /// remote through (`cos(π/2)` in `f32` is not 0). Between them the split is
+    /// equal-power: the squares sum to 1.
+    #[test]
+    fn monitor_mix_gains_are_exact_at_the_ends_and_equal_power_between() {
+        assert_eq!(monitor_mix_gains(0.0), (1.0, 0.0));
+        assert_eq!(monitor_mix_gains(1.0), (0.0, 1.0));
+        let (remote, local) = monitor_mix_gains(0.5);
+        assert!((remote - local).abs() < 1e-6, "{remote} / {local}");
+        assert!(monitor_mix_gains(0.25).0 > monitor_mix_gains(0.25).1, "below the middle favors remote");
+        for mix in [0.1, 0.25, 0.5, 0.75, 0.9] {
+            let (remote, local) = monitor_mix_gains(mix);
+            assert!((remote * remote + local * local - 1.0).abs() < 1e-6, "{mix}");
         }
     }
 }

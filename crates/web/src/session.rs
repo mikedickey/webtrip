@@ -7,7 +7,8 @@
 //!   network, and Regulator, receive path: network -> worklet)
 //!
 //! Audio and network are independent. `startAudio()` brings the engine up with
-//! no network (the worklet monitors the input and plays nothing back);
+//! no network (the output carries only your own capture, at the monitor mix's
+//! local gain: silent at the default);
 //! `connectNetwork()` dials a hub with no audio (WebRTC is ticked on an interval, since
 //! no audio callback exists to wake it). Whichever comes second attaches the
 //! engine's worklet node to the connection's stream buffers. `connect()`
@@ -664,8 +665,9 @@ impl WebTripSession {
 
     /// Start the audio engine: capture from the input device and play to the
     /// output device, independent of any network connection. With no
-    /// connection the engine monitors the input and plays nothing back; a
-    /// connection made now or later is attached to it.
+    /// connection the output carries only your own capture, at the monitor
+    /// mix's local gain (silent at the default); a connection made now or later
+    /// is attached to it.
     ///
     /// Arguments: an input `deviceId` from `getAudioDevices()` (`undefined`
     /// for the default), then whether to enable auto gain control, echo

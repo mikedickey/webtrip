@@ -24,11 +24,12 @@ export interface DeviceSettings {
   captureMode: CaptureMode | null;
   // Linear amplitudes (docs/audio-levels.md): never dB or percent. `inputGain`
   // is the trim's setting; `inputMuted` is the engine mute switch (meters keep
-  // reading while muted). Both are persisted independently.
+  // reading while muted). Both are persisted independently. `monitorMix` is not
+  // an amplitude but a balance, from 0 (all remote) to 1 (all local).
   inputGain: number;
   inputMuted: boolean;
   outputVolume: number;
-  monitorVolume: number;
+  monitorMix: number;
 }
 
 export type Settings = ConnectionSettings & DeviceSettings;
@@ -63,7 +64,7 @@ export function defaultSettings(devices: AudioDevices): Settings {
     inputGain: 1,
     inputMuted: false,
     outputVolume: 1,
-    monitorVolume: 0,
+    monitorMix: 0,
   };
 }
 
@@ -105,7 +106,7 @@ function sanitize(raw: unknown, fallback: Settings, levels: Levels): Settings {
     inputGain: trim("inputGain", levels.inputGainMax),
     inputMuted: bool("inputMuted"),
     outputVolume: amplitude("outputVolume", levels.faderMax),
-    monitorVolume: amplitude("monitorVolume", levels.faderMax),
+    monitorMix: amplitude("monitorMix", 1),
   };
 }
 
