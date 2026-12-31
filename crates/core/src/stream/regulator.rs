@@ -1045,6 +1045,8 @@ struct ConsumerState {
     beyond_now: usize,
     /// The consumer's copy of `Shared::jitter_buffer_bits`.
     jitter_buffer: JitterBuffer,
+    /// Whether the startup silence is over.
+    started_playing: bool,
     /// Crossfade ramps, `MAX_FPP` long, valid for `[..fpp]`.
     fade_up: Vec<f32>,
     fade_down: Vec<f32>,
@@ -1245,6 +1247,7 @@ impl Regulator {
             up_to_now,
             beyond_now,
             jitter_buffer,
+            started_playing: false,
             fade_up,
             fade_down,
             burg: BurgAlgorithm::with_capacity(UP_TO_NOW_MAX.max(up_to_now), up_to_now),
@@ -1679,9 +1682,10 @@ impl ConsumerState {
     }
 
     /// Whether the stream is still in its startup silence: nothing has
-    /// arrived, or the opening tolerance window has not yet elapsed.
+    /// arrived, or the opening tolerance window has not yet elapsed. Once
+    /// past it, a longer tolerance does not bring it back.
     fn in_startup(&self, last_seq_in_raw: i32, relative_now: f64) -> bool {
-        last_seq_in_raw == SEQ_NONE || relative_now < self.tolerance_ms
+        last_seq_in_raw == SEQ_NONE || (!self.started_playing && relative_now < self.tolerance_ms)
     }
 
     /// Pull one packet's worth of output (no pull-clock tick). `output` must
@@ -1703,6 +1707,8 @@ impl ConsumerState {
             self.publish_stats(sh);
             return false;
         }
+
+        self.started_playing = true;
 
         // A started stream's width is fixed for the regulator's life, and the
         // Acquire above ordered its adoption.
@@ -2964,6 +2970,22 @@ mod tests {
         update_tolerance(&mut reg, 8100.0);
         assert_eq!(consumer(&mut reg).current_headroom, 0.0);
         assert_eq!(consumer(&mut reg).tolerance_ms, 5.0);
+    }
+
+    /// The opening silence happens once: a longer tolerance chosen early in a
+    /// stream that is already playing must not bring it back.
+    #[test]
+    fn test_longer_fixed_tolerance_does_not_restart_the_startup_silence() {
+        let mut reg = Regulator::with_params(1, 32, 48_000, JitterBuffer::Auto);
+        let mut output = [0.0; 32];
+        push_stored(&reg, 0, 1, &ramp_packet(0, 32, 1), 1.0);
+        push_stored(&reg, 1, 1, &ramp_packet(1, 32, 1), 2.0);
+        assert!(reg.pop_at(&mut output, 20.0), "stream is playing");
+
+        reg.set_jitter_buffer(JitterBuffer::Fixed { tolerance_ms: 100.0 });
+        push_stored(&reg, 2, 1, &ramp_packet(2, 32, 1), 21.0);
+        assert!(reg.pop_at(&mut output, 22.0), "stream is still playing");
+        assert!(output.iter().any(|&sample| sample != 0.0));
     }
 
     /// The JSON shape is what JavaScript passes to `setJitterBuffer`.
